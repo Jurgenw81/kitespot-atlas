@@ -618,7 +618,7 @@ const verdict = (v,k) => v==null?'No data': v<20?'Stay home': v<45? (k.state==='
 /* ── 5. data sources (each one is a plugin) ───────────────────────────── */
 /* Point this at the Cloudflare Worker in /worker to share one edge cache across
    every visitor; leave it '' to call Open-Meteo directly from each browser. */
-const WX_PROXY = 'https://kite-wx.codeingwithjoe.workers.dev/';   // e.g. 'https://kite-wx.yourname.workers.dev'
+const WX_PROXY = 'https://kite-wx.codeingwithjoe.workers.dev';   // e.g. 'https://kite-wx.yourname.workers.dev'
 const OM = (WX_PROXY || 'https://api.open-meteo.com') + '/v1/forecast';
 const live = new Map();  // spotId -> {wind,gust,dir,temp,rain,hourly,daily,at}
 
