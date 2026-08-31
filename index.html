@@ -619,7 +619,7 @@ const verdict = (v,k) => v==null?'No data': v<20?'Stay home': v<45? (k.state==='
 /* Point this at the Cloudflare Worker in /worker to share one edge cache across
    every visitor; leave it '' to call Open-Meteo directly from each browser. */
 const WX_PROXY = 'https://kite-wx.codeingwithjoe.workers.dev';   // e.g. 'https://kite-wx.yourname.workers.dev'
-const OM = (WX_PROXY || 'https://api.open-meteo.com') + '/v1/forecast';
+const OM = (WX_PROXY.replace(/\/+$/, '') || 'https://api.open-meteo.com') + '/v1/forecast';
 const live = new Map();  // spotId -> {wind,gust,dir,temp,rain,hourly,daily,at}
 
 /* Current conditions for every spot, in chunks. One 7-day hourly payload per
@@ -1741,6 +1741,8 @@ function initWebMCP(){
   const controller = new AbortController();
   const { signal } = controller;
   const tools = [];
+  // Handy for testing without an agent attached: atlasTools.get_map_state()
+  const atlasTools = {};
 
   const tool = def => {
    try{
@@ -1755,6 +1757,7 @@ function initWebMCP(){
       },
     }, { signal });
     Promise.resolve(reg).catch(e => console.warn('[atlas] tool rejected:', def.name, e?.message));
+    atlasTools[def.name] = (input={}) => def.execute(input);
     tools.push(def.name);
    }catch(e){ console.warn('[atlas] tool failed to register:', def.name, e?.message); }
   };
@@ -2069,6 +2072,7 @@ function initWebMCP(){
     },
   });
 
+  window.atlasTools = atlasTools;
   const badge = document.getElementById('mcpBadge');
   if(badge) badge.textContent = `${tools.length} agent tools live`;
   return { supported:true, tools, dispose:()=>controller.abort() };
