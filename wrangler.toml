@@ -1,0 +1,6 @@
+name = "kite-wx"
+main = "index.js"
+compatibility_date = "2026-08-01"
+
+# No bindings needed — the Cache API is available by default.
+# Deploy with:  npx wrangler deploy

@@ -1,0 +1,2150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Kitespot Atlas — live wind map</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+<!-- WebMCP: native in Chrome 149+ and ChatGPT's in-app browser; polyfilled everywhere else. -->
+<script>window.__webMCPPolyfillOptions = { installTestingShim: 'if-missing' };</script>
+<script src="https://unpkg.com/@mcp-b/webmcp-polyfill@latest/dist/index.iife.js"></script>
+<style>
+/* ── tokens ───────────────────────────────────────────────────────────── */
+:root{
+  --abyss:#06141f;      /* deep water */
+  --hull:#0d2433;       /* panel */
+  --hull-2:#12303f;     /* raised */
+  --line:#1d4055;
+  --foam:#e9f3f5;       /* primary text */
+  --chart:#7fa8b8;      /* secondary text, chart ink */
+  --signal:#ffd23f;     /* buoy yellow — the one accent */
+  --tide:#2ad3a8;       /* good */
+  --squall:#ff5f56;     /* overpowered / danger */
+  --dead:#4b6a7a;       /* no wind */
+  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,monospace;
+  --sans:"Helvetica Neue",Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --rail:320px;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--abyss);color:var(--foam);font-family:var(--sans);overscroll-behavior:none}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:none}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px}
+
+/* ── agent presence ───────────────────────────────────────────────────── */
+#mcpBadge{display:inline-flex;align-items:center;gap:5px;margin-top:6px;padding:2px 8px;border:1px solid var(--line);
+  border-radius:20px;font:600 9px/1.6 var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--chart)}
+#mcpBadge::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--tide)}
+#wxErr{display:none;margin:8px 0 0;padding:9px 11px;background:rgba(255,95,86,.10);
+  border:1px solid var(--squall);border-radius:8px;font:400 11px/1.5 var(--sans);color:var(--foam)}
+#wxErr.show{display:grid;gap:4px}
+#wxErr b{font:600 10px var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--squall)}
+#wxErr span{font-family:var(--mono);font-size:10.5px;word-break:break-word}
+#wxErr .hint{font-family:var(--sans);font-size:10.5px;color:var(--chart)}
+#wxErr .btn{justify-self:start;margin-top:3px;padding:3px 10px;border:1px solid var(--line);border-radius:6px}
+#agentLog{display:none;margin:8px 0 0;padding:8px 10px;background:var(--hull-2);border:1px solid var(--line);border-radius:8px}
+#agentLog.show{display:block}
+#agentLog .ev{display:grid;grid-template-columns:auto 1fr auto;gap:6px;align-items:baseline;
+  font:400 10.5px/1.5 var(--sans);color:var(--chart);opacity:.55}
+#agentLog .ev.fresh{opacity:1;color:var(--foam)}
+#agentLog .ev b{font:600 10.5px var(--mono);color:var(--signal)}
+#agentLog .ev i{font-size:9px;font-style:normal;color:var(--dead)}
+@media (prefers-reduced-motion:no-preference){ #agentLog .ev.fresh{animation:evIn .28s ease-out} }
+@keyframes evIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+
+/* type roles */
+.eyebrow{font:600 10px/1 var(--sans);letter-spacing:.18em;text-transform:uppercase;color:var(--chart)}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+
+/* ── shell ────────────────────────────────────────────────────────────── */
+#app{position:fixed;inset:0;display:grid;grid-template-columns:var(--rail) 1fr}
+#map{position:relative;z-index:0;background:#04101a}
+.leaflet-container{background:#04101a;font-family:var(--sans)}
+.dark-tiles{filter:invert(1) hue-rotate(185deg) brightness(.78) contrast(1.22) saturate(.55)}
+.leaflet-control-attribution{background:rgba(6,20,31,.8)!important;color:var(--dead)!important;font-size:9px}
+.leaflet-control-attribution a{color:var(--chart)!important}
+.leaflet-bar a{background:var(--hull)!important;color:var(--foam)!important;border-color:var(--line)!important}
+
+/* ── left rail ────────────────────────────────────────────────────────── */
+#rail{background:var(--hull);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;z-index:2}
+#brand{padding:16px 16px 12px;border-bottom:1px solid var(--line)}
+#brand h1{margin:0;font:800 19px/1 var(--sans);letter-spacing:-.03em;text-transform:uppercase}
+#brand h1 span{color:var(--signal)}
+#brand p{margin:5px 0 0;font-size:11px;color:var(--chart)}
+#status{margin-top:9px;display:flex;align-items:center;gap:6px;font:500 10px var(--mono);color:var(--chart)}
+#status .dot{width:6px;height:6px;border-radius:50%;background:var(--tide);box-shadow:0 0 0 0 rgba(42,211,168,.6);animation:pulse 2.4s infinite}
+#status.stale .dot{background:var(--signal);animation:none}
+@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(42,211,168,0)}100%{box-shadow:0 0 0 0 rgba(42,211,168,0)}}
+
+.rail-scroll{overflow-y:auto;flex:1;min-height:0}
+.block{padding:14px 16px;border-bottom:1px solid var(--line)}
+.block > .eyebrow{display:block;margin-bottom:9px}
+
+#search{width:100%;background:var(--abyss);border:1px solid var(--line);border-radius:7px;padding:8px 10px;font-size:13px}
+#search:focus{outline:2px solid var(--signal);outline-offset:-1px}
+
+.chips{display:flex;flex-wrap:wrap;gap:5px}
+.chip{border:1px solid var(--line);border-radius:20px;padding:4px 10px;font-size:11px;color:var(--chart);background:var(--abyss);transition:.12s}
+.chip:hover{border-color:var(--chart)}
+.chip[aria-pressed="true"]{background:var(--signal);color:#06141f;border-color:var(--signal);font-weight:600}
+
+/* leaderboard */
+.board{display:flex;flex-direction:column}
+.row{display:grid;grid-template-columns:34px 1fr auto;gap:9px;align-items:center;padding:8px 16px;border-bottom:1px solid rgba(29,64,85,.5);text-align:left;width:100%}
+.row:hover{background:var(--hull-2)}
+.row[aria-current="true"]{background:var(--hull-2);box-shadow:inset 3px 0 0 var(--signal)}
+.score{font:700 15px var(--mono);text-align:right}
+.row .nm{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .sub{font-size:10px;color:var(--chart);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kn{font:600 12px var(--mono);color:var(--chart);text-align:right}
+.kn b{display:block;font-size:9px;font-weight:500;color:var(--dead)}
+.arrow{display:block;transition:transform .5s ease}
+
+/* ── detail panel ─────────────────────────────────────────────────────── */
+#detail{position:absolute;top:0;right:0;bottom:0;width:390px;max-width:100%;background:var(--hull);border-left:1px solid var(--line);
+  transform:translateX(102%);transition:transform .32s cubic-bezier(.4,0,.2,1);z-index:1000;display:flex;flex-direction:column;box-shadow:-24px 0 60px rgba(0,0,0,.5)}
+#detail.open{transform:none}
+#detail header{padding:16px 18px 12px;border-bottom:1px solid var(--line);position:relative;flex:0 0 auto}
+#detail h2{margin:4px 0 0;font:800 22px/1.08 var(--sans);letter-spacing:-.03em}
+#close{position:absolute;top:12px;right:12px;width:30px;height:30px;border-radius:50%;border:1px solid var(--line);color:var(--chart);font-size:15px;line-height:1}
+#close:hover{color:var(--foam);border-color:var(--chart)}
+#panels{overflow-y:auto;flex:1;min-height:0}
+.card{padding:16px 18px;border-bottom:1px solid var(--line)}
+.card > .eyebrow{display:block;margin-bottom:10px}
+
+/* signature: the dial */
+.dial-wrap{display:flex;gap:14px;align-items:center}
+.dial{flex:0 0 138px}
+.readout{flex:1;min-width:0}
+.readout .big{font:700 34px/1 var(--mono);letter-spacing:-.04em}
+.readout .big small{font-size:13px;font-weight:500;color:var(--chart);letter-spacing:0}
+.readout .verdict{margin-top:6px;font:700 12px var(--sans);letter-spacing:.04em;text-transform:uppercase}
+.readout dl{margin:11px 0 0;display:grid;grid-template-columns:auto 1fr;gap:3px 10px;font-size:11px}
+.readout dt{color:var(--dead)}
+.readout dd{margin:0;font-family:var(--mono);color:var(--chart)}
+
+.kite{margin-top:12px;background:var(--abyss);border:1px solid var(--line);border-radius:9px;padding:11px 13px;display:flex;align-items:center;gap:12px}
+.kite .size{font:700 27px var(--mono);color:var(--signal);line-height:1}
+.kite .size small{font-size:12px}
+.kite p{margin:0;font-size:11px;color:var(--chart);line-height:1.45}
+
+/* timeline */
+.timeline{display:flex;gap:1.5px;align-items:flex-end;height:62px}
+.timeline i{flex:1;border-radius:1.5px 1.5px 0 0;min-height:2px;position:relative}
+.tl-axis{display:flex;justify-content:space-between;margin-top:5px;font:500 9px var(--mono);color:var(--dead)}
+.days{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-top:4px}
+.day{background:var(--abyss);border:1px solid var(--line);border-radius:6px;padding:6px 3px;text-align:center}
+.day .d{font:600 9px var(--sans);color:var(--dead);text-transform:uppercase}
+.day .v{font:700 13px var(--mono);margin-top:2px}
+.day .g{font:500 9px var(--mono);color:var(--dead)}
+
+.tags{display:flex;flex-wrap:wrap;gap:5px}
+.tag{border:1px solid var(--line);border-radius:5px;padding:3px 7px;font-size:10.5px;color:var(--chart)}
+.tag.warn{border-color:rgba(255,95,86,.45);color:#ffb0ab}
+.months{display:grid;grid-template-columns:repeat(12,1fr);gap:2px}
+.months i{height:20px;border-radius:3px;background:var(--abyss);border:1px solid var(--line);font:600 8px/18px var(--mono);text-align:center;color:var(--dead)}
+.months i.on{background:var(--signal);border-color:var(--signal);color:#06141f}
+
+.poi{display:flex;flex-direction:column;gap:6px}
+.poi a{display:flex;justify-content:space-between;gap:10px;text-decoration:none;color:var(--foam);font-size:12px;padding:7px 9px;background:var(--abyss);border:1px solid var(--line);border-radius:6px}
+.poi a:hover{border-color:var(--chart)}
+.poi span{font:500 10px var(--mono);color:var(--dead);white-space:nowrap}
+.muted{color:var(--dead);font-size:11.5px;margin:0;line-height:1.5}
+.btn{border:1px solid var(--line);border-radius:7px;padding:8px 12px;font-size:12px;font-weight:600;color:var(--foam);background:var(--abyss)}
+.btn:hover{border-color:var(--chart)}
+.btn.on{background:var(--signal);color:#06141f;border-color:var(--signal)}
+.btn-row{display:flex;gap:6px;flex-wrap:wrap}
+label.f{display:block;font-size:10.5px;color:var(--chart);margin-bottom:4px}
+input.f,select.f{width:100%;background:var(--abyss);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:12.5px;font-family:var(--mono)}
+
+/* wind field */
+#windCanvas{position:absolute;pointer-events:none}
+.wind-toggle{background:var(--hull)!important;border:1px solid var(--line);border-radius:7px;padding:7px 10px;font:600 11px var(--sans);color:var(--chart);box-shadow:0 2px 10px rgba(0,0,0,.4)}
+.wind-toggle.on{color:var(--signal);border-color:var(--signal)}
+.wind-key{display:flex;align-items:center;gap:5px;margin-top:5px;background:rgba(13,36,51,.9);border:1px solid var(--line);border-radius:7px;padding:5px 8px;font:500 9px var(--mono);color:var(--dead)}
+.wind-key i{width:34px;height:5px;border-radius:3px;background:linear-gradient(90deg,#4b6a7a,#2ad3a8,#ffd23f,#ff5f56)}
+
+/* log + alerts */
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:9px}
+.seg{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{flex:1;padding:7px 2px;font:600 10.5px var(--sans);color:var(--chart);border-right:1px solid var(--line)}
+.seg button:last-child{border-right:none}
+.seg button.on{background:var(--signal);color:#06141f}
+.stars{display:flex;gap:3px}
+.stars button{font-size:16px;color:var(--line);line-height:1}
+.stars button.on{color:var(--signal)}
+.sess{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-top:1px solid rgba(29,64,85,.6);font-size:11.5px}
+.sess .l{min-width:0}
+.sess .d{font:500 10px var(--mono);color:var(--dead)}
+.sess .r{font:600 11px var(--mono);color:var(--chart);white-space:nowrap;text-align:right}
+.calib{background:var(--abyss);border:1px solid var(--line);border-radius:8px;padding:9px 11px;margin-bottom:11px;font-size:11px;color:var(--chart);line-height:1.5}
+.calib b{color:var(--signal);font-family:var(--mono)}
+.alertbar{display:flex;align-items:center;gap:8px;margin-top:8px}
+.alertbar input[type=range]{flex:1;accent-color:var(--signal)}
+#bell{position:absolute;top:12px;right:52px;font-size:14px;color:var(--signal);display:none}
+
+/* markers */
+.spot-mk{display:grid;place-items:center}
+.spot-mk .ring{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;border:1.5px solid;background:rgba(6,20,31,.82);transition:.15s}
+.spot-mk:hover .ring{transform:scale(1.18)}
+.spot-mk .val{font:700 9.5px var(--mono)}
+.spot-mk.sel .ring{box-shadow:0 0 0 4px rgba(255,210,63,.28)}
+
+/* compare tray */
+#tray{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:900;display:none;gap:8px;align-items:stretch;
+  background:rgba(13,36,51,.94);border:1px solid var(--line);border-radius:12px;padding:8px;backdrop-filter:blur(10px)}
+#tray.show{display:flex}
+.tcard{min-width:120px;padding:6px 10px;border-right:1px solid var(--line)}
+.tcard:last-of-type{border:none}
+.tcard .nm{font-size:11px;font-weight:600;white-space:nowrap;max-width:130px;overflow:hidden;text-overflow:ellipsis}
+.tcard .v{font:700 18px var(--mono);margin-top:1px}
+.tcard .s{font:500 9.5px var(--mono);color:var(--dead)}
+
+@media (max-width:860px){
+  #app{grid-template-columns:1fr;grid-template-rows:1fr}
+  #rail{position:absolute;inset:auto 0 0 0;height:46vh;border-right:none;border-top:1px solid var(--line);border-radius:14px 14px 0 0;z-index:800;transform:translateY(calc(100% - 58px));transition:transform .3s}
+  #rail.up{transform:none}
+  #railGrab{display:block!important}
+  #detail{width:100%;top:auto;height:78vh;border-radius:14px 14px 0 0;border-left:none;border-top:1px solid var(--line);transform:translateY(102%)}
+  #detail.open{transform:none}
+  #tray{bottom:64px}
+}
+#railGrab{display:none;width:100%;padding:10px;text-align:center;border-bottom:1px solid var(--line)}
+#railGrab b{display:inline-block;width:36px;height:4px;border-radius:3px;background:var(--line)}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="rail">
+    <button id="railGrab"><b></b></button>
+    <div id="brand">
+      <h1>Kitespot <span>Atlas</span></h1>
+      <p>Live wind, kite calls and spot intel for <span class="num" id="spotCount">—</span> spots.</p>
+      <div id="status"><span class="dot"></span><span id="statusTxt">connecting…</span></div>
+      <div id="mcpBadge">checking agent bridge</div>
+      <div id="wxErr" role="alert"></div>
+      <div id="agentLog" aria-live="polite" aria-label="Agent activity"></div>
+    </div>
+    <div class="rail-scroll">
+      <div class="block">
+        <input id="search" placeholder="Spot, country, or what you want to ride" autocomplete="off" />
+        <span class="eyebrow" style="display:block;margin:13px 0 6px">Water you want</span>
+        <div class="chips" id="waterChips"></div>
+        <label class="f" for="monthSel" style="margin:13px 0 4px">Going in</label>
+        <select class="f" id="monthSel"></select>
+      </div>
+      <div class="block" style="padding-bottom:10px">
+        <span class="eyebrow">Rider — sets every kite call</span>
+        <div style="display:flex;gap:8px">
+          <div style="flex:0 0 84px"><label class="f" for="rWeight">Weight kg</label><input class="f num" id="rWeight" type="number" min="35" max="140" /></div>
+          <div style="flex:1"><label class="f" for="rQuiver">Quiver m²</label><input class="f num" id="rQuiver" placeholder="7, 9, 12" /></div>
+        </div>
+      </div>
+      <div style="padding:14px 16px 6px"><span class="eyebrow" id="boardTitle">Firing right now</span></div>
+      <div class="board" id="board"></div>
+    </div>
+  </aside>
+
+  <div id="map"></div>
+
+  <section id="detail" aria-hidden="true">
+    <header>
+      <button id="close" aria-label="Close spot">✕</button>
+      <span class="eyebrow" id="dRegion"></span>
+      <h2 id="dName"></h2>
+    </header>
+    <div id="panels"></div>
+  </section>
+
+  <div id="tray"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+/* cdnjs blocked? fall back to unpkg while the parser is still running. */
+if(!window.L) document.write('<scr'+'ipt src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/scr'+'ipt>'
+  + '<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">');
+</script>
+<script>
+/* ═══════════════════════════════════════════════════════════════════════
+   KITESPOT ATLAS
+   Extension points (all on window.Kitemap):
+     Kitemap.addSpots([...])            add / override spots
+     Kitemap.addPanel({id,title,render}) add a card to the spot detail view
+     Kitemap.addSource(name, fn)        async data source, result merged into ctx
+     Kitemap.addLayer(name, fn)         gets the Leaflet map, returns a layer
+     Kitemap.on(event, fn)              spot:select, data:refresh, rider:change
+   Everything below is built on those same four registries.
+   ══════════════════════════════════════════════════════════════════════ */
+
+/* ── 1. spot catalogue ─────────────────────────────────────────────────
+   water: flat | chop | wave | lagoon     level: beginner|intermediate|advanced
+   dirs: working wind sectors             months: 1-12 season                */
+const SPOTS = [
+ // Europe
+ {id:'tarifa',n:'Tarifa',c:'Spain',r:'Andalusia',lat:36.014,lon:-5.604,water:'chop',level:'intermediate',dirs:['E','W'],months:[4,5,6,7,8,9],tide:1,tags:['Levante gale','Crowded','Kite school hub'],warn:['Strong current with Levante','Beach zoning enforced']},
+ {id:'sotavento',n:'Sotavento',c:'Spain',r:'Fuerteventura',lat:28.045,lon:-14.32,water:'lagoon',level:'beginner',dirs:['N','NE'],months:[4,5,6,7,8,9],tide:1,tags:['Tidal lagoon','PWA venue','Flat at high tide'],warn:['Lagoon drains at low tide']},
+ {id:'famara',n:'Famara',c:'Spain',r:'Lanzarote',lat:29.117,lon:-13.556,water:'wave',level:'advanced',dirs:['N','NE','NW'],months:[3,4,5,6,7,8,9],tide:1,tags:['Beach break','Big cliffs'],warn:['Shore dump','Rocks north end']},
+ {id:'pozo',n:'Pozo Izquierdo',c:'Spain',r:'Gran Canaria',lat:27.813,lon:-15.418,water:'wave',level:'advanced',dirs:['N','NE'],months:[5,6,7,8,9],tide:0,tags:['Nuclear wind','Wave arena'],warn:['Rocky launch','Regular 35kn+']},
+ {id:'medano',n:'El Médano',c:'Spain',r:'Tenerife',lat:28.045,lon:-16.539,water:'chop',level:'intermediate',dirs:['NE','E'],months:[4,5,6,7,8,9],tide:0,tags:['Year-round','Freestyle + wave']},
+ {id:'leucate',n:'La Franqui / Leucate',c:'France',r:'Occitanie',lat:42.954,lon:3.030,water:'chop',level:'intermediate',dirs:['NW','N'],months:[3,4,5,9,10,11],tide:0,tags:['Tramontane','Mondial du Vent'],warn:['Tramontane is offshore-ish and gusty']},
+ {id:'almanarre',n:'Almanarre',c:'France',r:'Hyères',lat:43.080,lon:6.130,water:'flat',level:'beginner',dirs:['W','E'],months:[3,4,5,6,9,10],tide:0,tags:['Shallow','Mistral']},
+ {id:'stagnone',n:'Lo Stagnone',c:'Italy',r:'Sicily',lat:37.872,lon:12.446,water:'lagoon',level:'beginner',dirs:['W','NW','SE'],months:[4,5,6,7,8,9],tide:0,tags:['Waist-deep 3km lagoon','Best learn-to-kite in EU']},
+ {id:'trettu',n:'Punta Trettu',c:'Italy',r:'Sardinia',lat:39.117,lon:8.470,water:'flat',level:'beginner',dirs:['W','NW','SE'],months:[3,4,5,6,9,10],tide:0,tags:['Butter flat','Waist deep']},
+ {id:'garda',n:'Lake Garda — Torbole',c:'Italy',r:'Trentino',lat:45.880,lon:10.870,water:'flat',level:'intermediate',dirs:['N','S'],months:[4,5,6,7,8,9],tide:0,inland:1,tags:['Thermal Ora','Alpine backdrop'],warn:['Wind windows are strictly timed']},
+ {id:'brouwersdam',n:'Brouwersdam',c:'Netherlands',r:'Zeeland',lat:51.750,lon:3.850,water:'chop',level:'intermediate',dirs:['SW','W','NW'],months:[3,4,5,6,9,10,11],tide:1,tags:['Sea + inner lake','Storm-chaser favourite']},
+ {id:'fehmarn',n:'Fehmarn',c:'Germany',r:'Baltic',lat:54.420,lon:11.190,water:'chop',level:'intermediate',dirs:['W','SW','NE'],months:[4,5,6,7,8,9],tide:0,tags:['Kitesurf World Cup','Shallow bays']},
+ {id:'podersdorf',n:'Podersdorf',c:'Austria',r:'Neusiedler See',lat:47.850,lon:16.840,water:'flat',level:'beginner',dirs:['NW','SE'],months:[4,5,6,7,8,9],tide:0,inland:1,tags:['Steppe lake, 1.5m deep','Austria\'s home spot'],warn:['Thunderstorm fronts build fast']},
+ {id:'prasonisi',n:'Prasonisi',c:'Greece',r:'Rhodes',lat:35.889,lon:27.762,water:'flat',level:'intermediate',dirs:['N','NW'],months:[5,6,7,8,9],tide:0,tags:['Two seas, one sandbar','Meltemi']},
+ {id:'afiartis',n:'Afiartis',c:'Greece',r:'Karpathos',lat:35.423,lon:27.150,water:'chop',level:'advanced',dirs:['N','NW'],months:[6,7,8,9],tide:0,tags:['Windiest island in the Aegean'],warn:['Very strong Meltemi, 30kn+ normal']},
+ {id:'mikrivigla',n:'Mikri Vigla',c:'Greece',r:'Naxos',lat:37.040,lon:25.370,water:'chop',level:'intermediate',dirs:['N','NE'],months:[5,6,7,8,9],tide:0,tags:['Bay + wave side']},
+ {id:'alacati',n:'Alaçatı',c:'Türkiye',r:'Çeşme',lat:38.250,lon:26.340,water:'flat',level:'beginner',dirs:['N','NW'],months:[5,6,7,8,9],tide:0,tags:['Shoulder-deep bay','Freestyle heaven']},
+ {id:'gokova',n:'Akyaka / Gökova',c:'Türkiye',r:'Muğla',lat:37.050,lon:28.330,water:'flat',level:'beginner',dirs:['W','SW'],months:[5,6,7,8,9],tide:0,tags:['Thermal like clockwork 12:00–18:00']},
+ // Africa & Atlantic islands
+ {id:'dakhla',n:'Dakhla',c:'Morocco',r:'Western Sahara',lat:23.870,lon:-15.950,water:'lagoon',level:'beginner',dirs:['N','NE'],months:[1,2,3,4,5,6,7,8,9,10,11,12],tide:1,tags:['Flat lagoon + speed strip','Wind almost every day']},
+ {id:'essaouira',n:'Essaouira',c:'Morocco',r:'Atlantic',lat:31.510,lon:-9.770,water:'wave',level:'intermediate',dirs:['N','NW'],months:[4,5,6,7,8,9],tide:1,tags:['Side-on wave','Medina life']},
+ {id:'langebaan',n:'Langebaan',c:'South Africa',r:'West Coast',lat:-33.090,lon:18.030,water:'flat',level:'beginner',dirs:['S','SW'],months:[10,11,12,1,2,3],tide:1,tags:['Lagoon flat water']},
+ {id:'blouberg',n:'Bloubergstrand',c:'South Africa',r:'Cape Town',lat:-33.810,lon:18.470,water:'wave',level:'advanced',dirs:['S','SE'],months:[11,12,1,2,3],tide:1,tags:['Cape Doctor','Red Bull King of the Air'],warn:['Heavy shore break','Sharks — respect local flags']},
+ {id:'paje',n:'Paje',c:'Tanzania',r:'Zanzibar',lat:-6.270,lon:39.540,water:'flat',level:'beginner',dirs:['NE','SE'],months:[12,1,2,3,6,7,8,9],tide:1,tags:['Turquoise reef lagoon'],warn:['Sea urchins — reef boots']},
+ {id:'djerba',n:'Djerba',c:'Tunisia',r:'Medenine',lat:33.800,lon:10.900,water:'flat',level:'beginner',dirs:['E','NE'],months:[4,5,6,7,8,9],tide:1,tags:['Warm shallow flats']},
+ {id:'somabay',n:'Soma Bay',c:'Egypt',r:'Red Sea',lat:26.840,lon:33.990,water:'flat',level:'beginner',dirs:['N','NW'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Huge flat lagoon','Reliable thermal']},
+ {id:'elgouna',n:'El Gouna',c:'Egypt',r:'Red Sea',lat:27.400,lon:33.680,water:'flat',level:'beginner',dirs:['N','NW'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Downwinders to Mangroovy']},
+ {id:'dahab',n:'Dahab — Blue Lagoon',c:'Egypt',r:'Sinai',lat:28.480,lon:34.510,water:'flat',level:'intermediate',dirs:['N'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Desert lagoon','Remote camp']},
+ {id:'salkite',n:'Kite Beach, Sal',c:'Cape Verde',r:'Sal',lat:16.750,lon:-22.990,water:'wave',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3,4],tide:1,tags:['Down-the-line right','Warm water']},
+ {id:'boavista',n:'Boa Vista',c:'Cape Verde',r:'Boa Vista',lat:16.180,lon:-22.920,water:'chop',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3,4],tide:1,tags:['Empty beaches']},
+ // Americas
+ {id:'cumbuco',n:'Cumbuco',c:'Brazil',r:'Ceará',lat:-3.620,lon:-38.730,water:'chop',level:'intermediate',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['Cauípe lagoon downwinder','Buggy access']},
+ {id:'guajiru',n:'Ilha do Guajiru',c:'Brazil',r:'Ceará',lat:-2.830,lon:-40.430,water:'flat',level:'beginner',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['Mirror-flat lagoon','Slider park']},
+ {id:'jeri',n:'Jericoacoara',c:'Brazil',r:'Ceará',lat:-2.790,lon:-40.510,water:'chop',level:'intermediate',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['Dune sunsets','Lagoa do Paraíso']},
+ {id:'barragrande',n:'Barra Grande',c:'Brazil',r:'Piauí',lat:-2.920,lon:-41.300,water:'flat',level:'intermediate',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['Wind machine','Flat river mouth']},
+ {id:'cabarete',n:'Cabarete',c:'Dominican Rep.',r:'Puerto Plata',lat:19.750,lon:-70.410,water:'wave',level:'intermediate',dirs:['E','NE'],months:[1,2,3,4,5,6,7,8],tide:0,tags:['Thermal from 12:00','Kite Beach reef']},
+ {id:'laventana',n:'La Ventana',c:'Mexico',r:'Baja California Sur',lat:24.050,lon:-109.990,water:'chop',level:'intermediate',dirs:['N','NW'],months:[11,12,1,2,3],tide:0,tags:['El Norte','Desert + whales']},
+ {id:'islablanca',n:'Isla Blanca',c:'Mexico',r:'Quintana Roo',lat:21.300,lon:-86.800,water:'lagoon',level:'beginner',dirs:['E','SE'],months:[11,12,1,2,3,4,5],tide:0,tags:['Wide flat lagoon']},
+ {id:'hatteras',n:'Cape Hatteras',c:'USA',r:'North Carolina',lat:35.220,lon:-75.630,water:'flat',level:'intermediate',dirs:['SW','NE','N'],months:[4,5,6,9,10],tide:0,tags:['Pamlico Sound flats','Real Slick Park']},
+ {id:'hoodriver',n:'Hood River',c:'USA',r:'Oregon',lat:45.710,lon:-121.510,water:'chop',level:'advanced',dirs:['W'],months:[5,6,7,8,9],tide:0,inland:1,tags:['Columbia Gorge','Wind against current swell'],warn:['Strong river current, barge traffic']},
+ {id:'kanaha',n:'Kanaha Beach',c:'USA',r:'Maui',lat:20.900,lon:-156.430,water:'wave',level:'advanced',dirs:['NE','E'],months:[4,5,6,7,8,9],tide:0,tags:['Trades every afternoon'],warn:['Reef launch, strict local rules']},
+ {id:'bocagrandi',n:'Boca Grandi',c:'Aruba',r:'Aruba',lat:12.460,lon:-69.880,water:'wave',level:'advanced',dirs:['E','NE'],months:[1,2,3,4,5,6,7,8],tide:0,tags:['Side-off wave'],warn:['Sharp coral']},
+ {id:'atlantis',n:'Atlantis Beach',c:'Bonaire',r:'Bonaire',lat:12.050,lon:-68.280,water:'flat',level:'beginner',dirs:['E','NE'],months:[1,2,3,4,5,6,7,8],tide:0,tags:['Shallow, warm, steady']},
+ {id:'paracas',n:'Paracas',c:'Peru',r:'Ica',lat:-13.830,lon:-76.250,water:'flat',level:'intermediate',dirs:['S','SW'],months:[10,11,12,1,2,3],tide:0,tags:['Desert bay','Cold water — wear rubber']},
+ // Asia-Pacific
+ {id:'muine',n:'Mui Ne',c:'Vietnam',r:'Bình Thuận',lat:10.950,lon:108.240,water:'wave',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3,4],tide:0,tags:['Cheap, warm, windy'],warn:['Shore break at high tide']},
+ {id:'bulabog',n:'Bulabog, Boracay',c:'Philippines',r:'Aklan',lat:11.970,lon:121.930,water:'flat',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3],tide:1,tags:['Amihan season','Reef lagoon']},
+ {id:'huahin',n:'Hua Hin',c:'Thailand',r:'Prachuap',lat:12.560,lon:99.950,water:'flat',level:'beginner',dirs:['NE','SE'],months:[11,12,1,2,3,4,5],tide:1,tags:['Long shallow beach']},
+ {id:'kalpitiya',n:'Kalpitiya',c:'Sri Lanka',r:'Puttalam',lat:8.230,lon:79.760,water:'lagoon',level:'beginner',dirs:['SW','W'],months:[5,6,7,8,9,12,1,2],tide:0,tags:['Kappalady lagoon','Dolphin downwinders']},
+ {id:'sanur',n:'Sanur',c:'Indonesia',r:'Bali',lat:-8.700,lon:115.260,water:'flat',level:'intermediate',dirs:['SE','E'],months:[6,7,8,9,10],tide:1,tags:['Reef lagoon at high tide'],warn:['Only rideable near high tide']},
+ {id:'safetybay',n:'Safety Bay',c:'Australia',r:'Perth WA',lat:-32.280,lon:115.710,water:'flat',level:'beginner',dirs:['SW','S'],months:[11,12,1,2,3],tide:0,tags:['Fremantle Doctor','Flat behind the island']},
+ {id:'ouano',n:'Ouano',c:'New Caledonia',r:'La Foa',lat:-21.830,lon:165.810,water:'flat',level:'intermediate',dirs:['SE','E'],months:[9,10,11,12,1],tide:1,tags:['Lagoon of a lifetime']},
+ // Hawaii
+ {id:'kailua',n:'Kailua Beach',c:'USA',r:'Oahu',lat:21.397,lon:-157.739,water:'chop',level:'intermediate',dirs:['NE','E'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Trade winds most afternoons','Flat inside the reef','Flat Island downwinder'],warn:['Kite zones are enforced — launch only at the designated end']},
+ {id:'diamondhead',n:'Diamond Head',c:'USA',r:'Oahu',lat:21.256,lon:-157.805,water:'wave',level:'advanced',dirs:['NE','E'],months:[4,5,6,7,8,9],tide:0,tags:['Side-off wave riding','Waikiki skyline'],warn:['Reef bottom','Strong current, experienced riders only']},
+ {id:'anini',n:'Anini Beach',c:'USA',r:'Kauai',lat:22.223,lon:-159.446,water:'flat',level:'intermediate',dirs:['NE','E'],months:[4,5,6,7,8,9],tide:1,tags:['Longest fringing reef in Hawaii','Protected lagoon'],warn:['Reef channels — know the exits']},
+ {id:'abay',n:"Anaeho'omalu Bay",c:'USA',r:'Big Island',lat:19.917,lon:-155.887,water:'chop',level:'intermediate',dirs:['N','NE'],months:[4,5,6,7,8,9],tide:0,tags:['Afternoon thermal off the lava','Warm water year round']},
+ // French Polynesia
+ {id:'punaauia',n:'Punaauia',c:'French Polynesia',r:'Tahiti',lat:-17.628,lon:-149.616,water:'flat',level:'intermediate',dirs:['E','SE'],months:[5,6,7,8,9,10],tide:1,tags:['Lagoon inside the barrier reef','Maraamu trades'],warn:['Coral heads — reef boots','Passes have serious outgoing current']},
+ {id:'moorea',n:'Temae',c:'French Polynesia',r:'Moorea',lat:-17.492,lon:-149.762,water:'flat',level:'intermediate',dirs:['E','SE'],months:[5,6,7,8,9,10],tide:1,tags:['Turquoise lagoon','Volcanic ridgeline backdrop']},
+ {id:'borabora',n:'Matira',c:'French Polynesia',r:'Bora Bora',lat:-16.527,lon:-151.762,water:'flat',level:'intermediate',dirs:['E','SE'],months:[5,6,7,8,9,10],tide:1,tags:['Shallow sand flats','Postcard lagoon'],warn:['Boat traffic in the lagoon']},
+ // Caribbean — French Antilles
+ {id:'boisjolan',n:'Bois Jolan',c:'Guadeloupe',r:'Grande-Terre',lat:16.222,lon:-61.377,water:'flat',level:'beginner',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Shallow turquoise flats','Steady alizés']},
+ {id:'lemoule',n:'Le Moule',c:'Guadeloupe',r:'Grande-Terre',lat:16.335,lon:-61.348,water:'wave',level:'advanced',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:1,tags:['Atlantic reef break','Autre Bord'],warn:['Sharp reef','Strong current outside the pass']},
+ {id:'ansemichel',n:'Anse Michel',c:'Martinique',r:'Cap Chevalier',lat:14.452,lon:-60.836,water:'flat',level:'beginner',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Flat behind the reef','Warm and shallow']},
+ {id:'vauclin',n:'Pointe Faula',c:'Martinique',r:'Le Vauclin',lat:14.545,lon:-60.840,water:'flat',level:'beginner',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Waist-deep for 500 m','School hub']},
+ {id:'orientbay',n:'Le Galion',c:'Saint Martin',r:'Orient Bay',lat:18.086,lon:-63.010,water:'flat',level:'beginner',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Reef-protected flat bay','Kids-pool shallow']},
+ // Caribbean — eastern arc
+ {id:'jabberwock',n:'Jabberwock Beach',c:'Antigua',r:'Antigua',lat:17.152,lon:-61.780,water:'chop',level:'intermediate',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Trades straight off the Atlantic','Long open beach']},
+ {id:'silversands',n:'Silver Sands',c:'Barbados',r:'Christ Church',lat:13.056,lon:-59.522,water:'wave',level:'advanced',dirs:['E','NE'],months:[12,1,2,3,4,5,6],tide:1,tags:['Wave playground','Most consistent trades in the Antilles'],warn:['Reef and shore break','Not a learning spot']},
+ {id:'unionisland',n:'Clifton',c:'St Vincent & Grenadines',r:'Union Island',lat:12.598,lon:-61.412,water:'flat',level:'intermediate',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Reef lagoon','Happy Island downwinder']},
+ {id:'stjoris',n:'Sint Joris Bay',c:'Curaçao',r:'Curaçao',lat:12.117,lon:-68.855,water:'chop',level:'intermediate',dirs:['E','NE'],months:[1,2,3,4,5,6,7,8],tide:0,tags:['ABC trades','Inner bay plus open sea'],warn:['Onshore reef downwind']},
+ {id:'longbay',n:'Long Bay Beach',c:'Turks & Caicos',r:'Providenciales',lat:21.755,lon:-72.184,water:'flat',level:'beginner',dirs:['E','SE'],months:[11,12,1,2,3,4,5,6],tide:1,tags:['Waist-deep for a kilometre','Turquoise flats']},
+ {id:'oceanpark',n:'Ocean Park',c:'Puerto Rico',r:'San Juan',lat:18.457,lon:-66.043,water:'chop',level:'intermediate',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['City beach trades','Walk from Old San Juan']},
+ {id:'buenhombre',n:'Buen Hombre',c:'Dominican Rep.',r:'Monte Cristi',lat:19.860,lon:-71.130,water:'flat',level:'intermediate',dirs:['E','NE'],months:[1,2,3,4,5,6,7,8],tide:1,tags:['Flat lagoon plus a reef wave','Off-grid fishing village']},
+ {id:'burwood',n:'Burwood Beach',c:'Jamaica',r:'Montego Bay',lat:18.480,lon:-77.980,water:'chop',level:'beginner',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Long empty beach','Quiet scene']},
+ {id:'varadero',n:'Varadero',c:'Cuba',r:'Matanzas',lat:23.155,lon:-81.235,water:'chop',level:'intermediate',dirs:['E','SE','N'],months:[11,12,1,2,3,4],tide:0,tags:['Winter cold fronts','20 km of sand'],warn:['Front wind is gusty and shifts hard']},
+ // Caribbean — southern rim
+ {id:'losroques',n:'Los Roques',c:'Venezuela',r:'Archipiélago',lat:11.945,lon:-66.670,water:'flat',level:'intermediate',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Flat-water archipelago','Boat access to empty sandbars']},
+ {id:'elyaque',n:'El Yaque',c:'Venezuela',r:'Isla Margarita',lat:10.977,lon:-63.999,water:'flat',level:'beginner',dirs:['E','NE'],months:[1,2,3,4,5,6,7,8,9],tide:0,tags:['Waist-deep bay','One of the windiest spots in the Caribbean']},
+ {id:'cabodelavela',n:'Cabo de la Vela',c:'Colombia',r:'La Guajira',lat:12.220,lon:-72.160,water:'flat',level:'intermediate',dirs:['E','NE'],months:[12,1,2,3,4,5,6,7],tide:0,tags:['Desert meets sea','Wayuu territory — hire local guides']},
+ {id:'puertovelero',n:'Puerto Velero',c:'Colombia',r:'Atlántico',lat:10.930,lon:-75.070,water:'flat',level:'beginner',dirs:['N','NE'],months:[12,1,2,3,4,5,6],tide:0,tags:['Flat protected bay','Barranquilla weekend spot']},
+ // Australia
+ {id:'lancelin',n:'Lancelin',c:'Australia',r:'Western Australia',lat:-31.017,lon:115.330,water:'chop',level:'intermediate',dirs:['S','SW'],months:[11,12,1,2,3],tide:0,tags:['Ocean Classic venue','Flat inside, swell outside the island'],warn:['Reef and rocks at the north end']},
+ {id:'coronation',n:'Coronation Beach',c:'Australia',r:'Geraldton, Western Australia',lat:-28.605,lon:114.610,water:'chop',level:'advanced',dirs:['S','SW'],months:[10,11,12,1,2,3],tide:0,tags:['Cross-shore swell','One of the windiest coasts in Australia'],warn:['Remote, no patrol']},
+ {id:'exmouth',n:'Exmouth',c:'Australia',r:'Ningaloo, Western Australia',lat:-21.940,lon:114.130,water:'flat',level:'intermediate',dirs:['S','SE'],months:[9,10,11,12,1],tide:1,tags:['Ningaloo Reef lagoon','Whale sharks in season']},
+ {id:'leighton',n:'Leighton Beach',c:'Australia',r:'Perth, Western Australia',lat:-32.030,lon:115.750,water:'chop',level:'intermediate',dirs:['SW','S'],months:[11,12,1,2,3],tide:0,tags:['Fremantle Doctor most afternoons','City beach, easy access']},
+ {id:'stkilda',n:'St Kilda',c:'Australia',r:'Melbourne, Victoria',lat:-37.868,lon:144.973,water:'chop',level:'intermediate',dirs:['SW','S','N'],months:[10,11,12,1,2,3,4],tide:0,tags:['Skyline session','Sea breeze clockwork in summer'],warn:['Crowded — launch zone is strictly marked']},
+ {id:'sandypoint',n:'Sandy Point',c:'Australia',r:'Victoria',lat:-38.760,lon:146.140,water:'flat',level:'intermediate',dirs:['SW','W'],months:[10,11,12,1,2,3,4],tide:1,tags:['Flat behind the sandbar','Australian freestyle home']},
+ {id:'semaphore',n:'Semaphore',c:'Australia',r:'Adelaide, South Australia',lat:-34.840,lon:138.470,water:'chop',level:'beginner',dirs:['SW','W'],months:[10,11,12,1,2,3],tide:0,tags:['Gulf sea breeze','Long shallow beach']},
+ {id:'kurnell',n:'Kurnell',c:'Australia',r:'Sydney, New South Wales',lat:-34.010,lon:151.200,water:'flat',level:'intermediate',dirs:['NE','S'],months:[9,10,11,12,1,2,3],tide:1,tags:['Botany Bay flats','Sydney\'s main spot'],warn:['Boat traffic','Airport flight path — obey the zones']},
+ {id:'currumbin',n:'Currumbin',c:'Australia',r:'Gold Coast, Queensland',lat:-28.130,lon:153.480,water:'wave',level:'intermediate',dirs:['SE','NE'],months:[9,10,11,12,1,2,3],tide:1,tags:['Alley wave','Point break downwinder']},
+ {id:'yorkeys',n:'Yorkeys Knob',c:'Australia',r:'Cairns, Queensland',lat:-16.810,lon:145.720,water:'flat',level:'beginner',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['Winter trade winds','Warm shallow water'],warn:['Stingers Nov–May, check the flags','Crocodile country — heed the signs']},
+ // New Zealand
+ {id:'orewa',n:'Ōrewa',c:'New Zealand',r:'Auckland',lat:-36.585,lon:174.700,water:'chop',level:'beginner',dirs:['NE','SW'],months:[11,12,1,2,3,4],tide:1,tags:['Sheltered estuary plus open beach']},
+ {id:'maunganui',n:'Mount Maunganui',c:'New Zealand',r:'Bay of Plenty',lat:-37.640,lon:176.185,water:'wave',level:'intermediate',dirs:['W','SW','NE'],months:[10,11,12,1,2,3,4],tide:1,tags:['Harbour flats one side, ocean waves the other']},
+ {id:'lyallbay',n:'Lyall Bay',c:'New Zealand',r:'Wellington',lat:-41.330,lon:174.795,water:'wave',level:'advanced',dirs:['S','N'],months:[10,11,12,1,2,3,4],tide:1,tags:['Wellington earns its reputation'],warn:['Airport approach — no-fly zones apply','Cold water and strong current']},
+ {id:'newbrighton',n:'New Brighton',c:'New Zealand',r:'Christchurch',lat:-43.505,lon:172.730,water:'chop',level:'intermediate',dirs:['NE','SW'],months:[10,11,12,1,2,3,4],tide:1,tags:['Long sandy beach','Nor-easter sea breeze']},
+ // South Pacific
+ {id:'ansevata',n:'Anse Vata',c:'New Caledonia',r:'Nouméa',lat:-22.302,lon:166.442,water:'chop',level:'beginner',dirs:['SE','E'],months:[9,10,11,12,1,2],tide:1,tags:['Trades most afternoons','Îlot Canard downwinder']},
+ {id:'portvila',n:'Pango / Erakor',c:'Vanuatu',r:'Efate',lat:-17.760,lon:168.290,water:'flat',level:'intermediate',dirs:['SE','E'],months:[4,5,6,7,8,9,10],tide:1,tags:['Reef lagoon','Trade season is the dry season'],warn:['Coral bottom — reef boots']},
+ {id:'wailoaloa',n:'Wailoaloa Beach',c:'Fiji',r:'Nadi',lat:-17.790,lon:177.410,water:'chop',level:'beginner',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['Easy launch, ten minutes from the airport']},
+ {id:'namotu',n:'Wilkes Passage',c:'Fiji',r:'Mamanuca Islands',lat:-17.830,lon:177.180,water:'wave',level:'advanced',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['Reef pass waves','Boat access only'],warn:['Shallow coral','Serious current through the pass']},
+ {id:'muri',n:'Muri Lagoon',c:'Cook Islands',r:'Rarotonga',lat:-21.253,lon:-159.735,water:'flat',level:'beginner',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['Shallow lagoon inside the motus','Local school on the beach']},
+ {id:'aitutaki',n:'Aitutaki Lagoon',c:'Cook Islands',r:'Aitutaki',lat:-18.870,lon:-159.785,water:'flat',level:'intermediate',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['One of the great lagoons of the Pacific'],warn:['Coral heads','Remote — go with someone who knows it']},
+ {id:'salamumu',n:'Salamumu',c:'Samoa',r:'Upolu',lat:-14.050,lon:-171.870,water:'flat',level:'intermediate',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['Reef lagoon on the south coast'],warn:['No school, no rentals, no rescue — fully self-sufficient']},
+ {id:'tongatapu',n:'Nuku\'alofa lagoon',c:'Tonga',r:'Tongatapu',lat:-21.130,lon:-175.200,water:'flat',level:'intermediate',dirs:['SE','E'],months:[5,6,7,8,9,10],tide:1,tags:['Wide reef flats at mid tide'],warn:['Very thin scene — bring spares']},
+ {id:'agat',n:'Agat Bay',c:'Guam',r:'Guam',lat:13.390,lon:144.660,water:'chop',level:'intermediate',dirs:['NE','E'],months:[12,1,2,3,4,5],tide:1,tags:['Winter trades','Reef-protected inner bay']},
+ {id:'microbeach',n:'Micro Beach',c:'N. Mariana Is.',r:'Saipan',lat:15.220,lon:145.720,water:'flat',level:'beginner',dirs:['NE','E'],months:[12,1,2,3,4,5],tide:1,tags:['Flat lagoon inside the reef']},
+ {id:'majuro',n:'Majuro Lagoon',c:'Marshall Islands',r:'Majuro',lat:7.100,lon:171.200,water:'flat',level:'intermediate',dirs:['NE','E'],months:[12,1,2,3,4,5,6],tide:1,tags:['Enormous atoll lagoon','Trade winds straight down it'],warn:['No kite infrastructure whatsoever']},
+ {id:'tarawa',n:'Tarawa Lagoon',c:'Kiribati',r:'South Tarawa',lat:1.350,lon:173.030,water:'flat',level:'advanced',dirs:['NE','E'],months:[12,1,2,3,4,5],tide:1,tags:['Atoll lagoon on the equatorial trades','Expedition territory'],warn:['No rescue, no gear, no schools — everything comes with you']},
+ {id:'tanjungaan',n:'Tanjung Aan',c:'Indonesia',r:'Lombok',lat:-8.890,lon:116.310,water:'flat',level:'intermediate',dirs:['SE','E'],months:[6,7,8,9,10],tide:1,tags:['Horseshoe bay','Flat inside the reef']},
+ // Japan
+ {id:'kinbay',n:'Kin Bay',c:'Japan',r:'Okinawa',lat:26.450,lon:127.930,water:'flat',level:'intermediate',dirs:['N','NE'],months:[10,11,12,1,2,3,4],tide:1,tags:['Winter monsoon','Shallow protected bay']},
+ {id:'miyakojima',n:'Miyakojima',c:'Japan',r:'Okinawa',lat:24.800,lon:125.280,water:'flat',level:'intermediate',dirs:['N','NE','E'],months:[10,11,12,1,2,3,4],tide:1,tags:['Reef lagoons all round the island','A spot for every wind direction']},
+ {id:'hamanako',n:'Lake Hamana',c:'Japan',r:'Shizuoka',lat:34.720,lon:137.580,water:'flat',level:'beginner',dirs:['W','NW','SW'],months:[10,11,12,1,2,3,4],tide:0,inland:1,tags:['Brackish lake','Japan\'s busiest kite water']},
+ {id:'kujukuri',n:'Kujukuri',c:'Japan',r:'Chiba',lat:35.500,lon:140.430,water:'wave',level:'advanced',dirs:['N','NE','S'],months:[10,11,12,1,2,3],tide:1,tags:['Pacific beach break','Winter offshore days'],warn:['Powerful shore dump']},
+ // China & Taiwan
+ {id:'pingtan',n:'Pingtan Island',c:'China',r:'Fujian',lat:25.500,lon:119.790,water:'chop',level:'intermediate',dirs:['NE','N'],months:[10,11,12,1,2,3,4],tide:1,tags:['Taiwan Strait funnel','The centre of Chinese kiting']},
+ {id:'houhai',n:'Houhai Bay',c:'China',r:'Hainan',lat:18.250,lon:109.700,water:'wave',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3],tide:1,tags:['Winter monsoon','Gentle bay, small waves']},
+ {id:'penghu',n:'Penghu',c:'Taiwan',r:'Penghu Islands',lat:23.570,lon:119.570,water:'chop',level:'advanced',dirs:['NE','N'],months:[10,11,12,1,2,3],tide:1,tags:['Relentless winter monsoon'],warn:['Very strong wind','Reef and current']},
+ // South Asia & Indian Ocean
+ {id:'rameswaram',n:'Rameswaram',c:'India',r:'Tamil Nadu',lat:9.288,lon:79.312,water:'flat',level:'beginner',dirs:['SW','W','NE'],months:[1,2,5,6,7,8,9,12],tide:1,tags:['Shallow flat lagoon','Two monsoon wind seasons']},
+ {id:'dhanushkodi',n:'Dhanushkodi',c:'India',r:'Tamil Nadu',lat:9.150,lon:79.430,water:'flat',level:'intermediate',dirs:['SW','W','NE'],months:[1,2,5,6,7,8,9,12],tide:1,tags:['Ghost-town sandbar','Empty flat water both sides'],warn:['No facilities','Access can be restricted']},
+ {id:'morjim',n:'Morjim',c:'India',r:'Goa',lat:15.630,lon:73.730,water:'chop',level:'beginner',dirs:['W','NW'],months:[12,1,2,3],tide:1,tags:['Afternoon thermal','Short but reliable winter season']},
+ {id:'mandvi',n:'Mandvi',c:'India',r:'Gujarat',lat:22.830,lon:69.350,water:'flat',level:'intermediate',dirs:['SW','W'],months:[3,4,5,6,9],tide:1,tags:['Wide tidal flats'],warn:['Large tidal range — the water leaves fast']},
+ {id:'mannar',n:'Mannar',c:'Sri Lanka',r:'Northern Province',lat:8.980,lon:79.910,water:'flat',level:'intermediate',dirs:['SW','W'],months:[5,6,7,8,9],tide:1,tags:['Vast empty flats','Almost no one there']},
+ {id:'hulhumale',n:'Hulhumalé',c:'Maldives',r:'Kaafu Atoll',lat:4.212,lon:73.541,water:'chop',level:'intermediate',dirs:['NE','E','SW'],months:[1,2,3,6,7,8,12],tide:1,tags:['Atoll wind','Boat access to empty sandbanks']},
+ // Southeast Asia
+ {id:'pranburi',n:'Pranburi',c:'Thailand',r:'Prachuap',lat:12.400,lon:99.980,water:'flat',level:'beginner',dirs:['NE','E'],months:[11,12,1,2,3],tide:1,tags:['Quieter alternative to Hua Hin']},
+ {id:'naiyang',n:'Nai Yang',c:'Thailand',r:'Phuket',lat:8.090,lon:98.300,water:'chop',level:'intermediate',dirs:['W','SW'],months:[5,6,7,8,9],tide:1,tags:['Southwest monsoon season','Right under the flight path']},
+ {id:'vungtau',n:'Vung Tau',c:'Vietnam',r:'Bà Rịa',lat:10.340,lon:107.080,water:'chop',level:'beginner',dirs:['NE','E'],months:[11,12,1,2,3,4],tide:1,tags:['Weekend spot from Ho Chi Minh City']},
+ {id:'phanrang',n:'Phan Rang',c:'Vietnam',r:'Ninh Thuận',lat:11.560,lon:108.990,water:'flat',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3,4],tide:1,tags:['My Hoa lagoon','Flat and reliably windy']},
+ {id:'pagudpud',n:'Pagudpud',c:'Philippines',r:'Ilocos Norte',lat:18.560,lon:120.850,water:'chop',level:'intermediate',dirs:['NE','E'],months:[11,12,1,2,3],tide:1,tags:['Amihan on the north coast','Quiet compared to Boracay']},
+ // Arabian Peninsula
+ {id:'masirah',n:'Masirah Island',c:'Oman',r:'Ash Sharqiyah',lat:20.400,lon:58.800,water:'wave',level:'advanced',dirs:['SW','S'],months:[6,7,8,9],tide:1,tags:['Khareef monsoon','Empty desert-island waves'],warn:['Ferry access, no services','Turtle nesting beaches — stay off them']},
+ {id:'dubaikite',n:'Kite Beach',c:'UAE',r:'Dubai',lat:25.150,lon:55.200,water:'chop',level:'beginner',dirs:['NW','W'],months:[11,12,1,2,3,4],tide:1,tags:['Skyline session','Warm water all winter'],warn:['Permit and licence required — enforced']},
+ // Spain
+ {id:'valdevaqueros',n:'Valdevaqueros',c:'Spain',r:'Tarifa, Andalusia',lat:36.078,lon:-5.700,water:'chop',level:'intermediate',dirs:['E','W'],months:[4,5,6,7,8,9],tide:1,tags:['The big Tarifa bay','Dune backdrop'],warn:['Gets extremely busy in Levante']},
+ {id:'flagbeach',n:'Flag Beach, Corralejo',c:'Spain',r:'Fuerteventura',lat:28.720,lon:-13.840,water:'chop',level:'beginner',dirs:['N','NE'],months:[4,5,6,7,8,9],tide:1,tags:['Side-on trades','School beach next to the dunes']},
+ {id:'marmenor',n:'Mar Menor',c:'Spain',r:'Murcia',lat:37.740,lon:-0.850,water:'flat',level:'beginner',dirs:['NE','SW','E'],months:[3,4,5,6,9,10,11],tide:0,tags:['Europe\'s largest saltwater lagoon','Waist deep for hundreds of metres']},
+ {id:'trabucador',n:'El Trabucador',c:'Spain',r:'Delta de l\'Ebre, Catalonia',lat:40.610,lon:0.700,water:'flat',level:'intermediate',dirs:['NW','N','E'],months:[3,4,5,6,9,10,11],tide:0,tags:['Sandbar with flat water on both sides','Mistral and Garbí'],warn:['Road floods — check before driving out']},
+ {id:'castelldefels',n:'Castelldefels',c:'Spain',r:'Barcelona, Catalonia',lat:41.265,lon:1.975,water:'chop',level:'intermediate',dirs:['SW','S','E'],months:[3,4,5,9,10,11],tide:0,tags:['City-adjacent beach break','Thermal in spring']},
+ {id:'oliva',n:'Oliva',c:'Spain',r:'Valencia',lat:38.920,lon:-0.090,water:'chop',level:'beginner',dirs:['E','NE'],months:[3,4,5,6,9,10],tide:0,tags:['Long sandy beach','Reliable afternoon thermal']},
+ {id:'pollenca',n:'Badia de Pollença',c:'Spain',r:'Mallorca',lat:39.900,lon:3.090,water:'flat',level:'beginner',dirs:['NE','N'],months:[4,5,6,9,10],tide:0,tags:['Flat bay ringed by mountains']},
+ // Portugal
+ {id:'obidos',n:'Lagoa de Óbidos',c:'Portugal',r:'Leiria',lat:39.410,lon:-9.220,water:'flat',level:'beginner',dirs:['N','NW'],months:[4,5,6,7,8,9],tide:1,tags:['Flat lagoon behind the dunes','Nortada every afternoon']},
+ {id:'alvor',n:'Alvor',c:'Portugal',r:'Algarve',lat:37.130,lon:-8.610,water:'flat',level:'beginner',dirs:['W','SW'],months:[4,5,6,7,8,9],tide:1,tags:['Estuary flats at mid tide'],warn:['Strong outgoing current in the channel']},
+ {id:'guincho',n:'Guincho',c:'Portugal',r:'Cascais',lat:38.730,lon:-9.470,water:'wave',level:'advanced',dirs:['N','NW'],months:[5,6,7,8,9],tide:1,tags:['Heavy Atlantic beach break','Nortada howls'],warn:['Serious shore dump and rip']},
+ // Egypt
+ {id:'rassudr',n:'Ras Sudr',c:'Egypt',r:'Sinai',lat:29.600,lon:32.700,water:'flat',level:'beginner',dirs:['N','NW'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Butter-flat shallow bay','Weekend spot from Cairo']},
+ {id:'hurghada',n:'Hurghada',c:'Egypt',r:'Red Sea',lat:27.230,lon:33.840,water:'chop',level:'intermediate',dirs:['N','NW'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Big open bay','Downwinders along the resort strip']},
+ {id:'safaga',n:'Safaga',c:'Egypt',r:'Red Sea',lat:26.740,lon:33.940,water:'flat',level:'intermediate',dirs:['N','NW'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Steadier and emptier than Hurghada']},
+ {id:'marsaalam',n:'Wadi Lahami',c:'Egypt',r:'Marsa Alam',lat:24.320,lon:35.320,water:'flat',level:'intermediate',dirs:['N','NW'],months:[3,4,5,6,7,8,9,10],tide:0,tags:['Remote mangrove lagoon','Nothing else for miles'],warn:['Protected reef area — respect the zoning']},
+ {id:'nabq',n:'Nabq',c:'Egypt',r:'Sharm el-Sheikh, Sinai',lat:28.070,lon:34.420,water:'flat',level:'beginner',dirs:['N','NE'],months:[3,4,5,6,7,8,9,10],tide:1,tags:['Shallow lagoon inside the reef']},
+ // Italy
+ {id:'portopollo',n:'Porto Pollo',c:'Italy',r:'Sardinia',lat:41.180,lon:9.320,water:'flat',level:'intermediate',dirs:['W','NW','E'],months:[4,5,6,7,8,9],tide:0,tags:['Two bays, one for each wind','Mistral funnel']},
+ {id:'portobotte',n:'Porto Botte',c:'Italy',r:'Sardinia',lat:39.050,lon:8.550,water:'flat',level:'beginner',dirs:['W','NW','SE'],months:[3,4,5,6,9,10],tide:0,tags:['Shallow lagoon','Quieter than Punta Trettu']},
+ {id:'geralario',n:'Gera Lario',c:'Italy',r:'Lake Como',lat:46.150,lon:9.400,water:'flat',level:'intermediate',dirs:['S','N'],months:[4,5,6,7,8,9],tide:0,inland:1,tags:['Breva thermal every afternoon','Alps straight out of the water'],warn:['Wind window is short and strictly timed']},
+ {id:'talamone',n:'Talamone',c:'Italy',r:'Tuscany',lat:42.550,lon:11.130,water:'flat',level:'intermediate',dirs:['S','SE','W'],months:[4,5,6,9,10],tide:0,tags:['Flat bay under the old town']},
+ {id:'poetto',n:'Poetto',c:'Italy',r:'Cagliari, Sardinia',lat:39.200,lon:9.180,water:'chop',level:'beginner',dirs:['SE','W'],months:[4,5,6,9,10],tide:0,tags:['Eight kilometres of city beach']},
+ // Greece
+ {id:'kos',n:'Marmari, Kos',c:'Greece',r:'Dodecanese',lat:36.870,lon:27.130,water:'chop',level:'intermediate',dirs:['N','NW'],months:[5,6,7,8,9],tide:0,tags:['Meltemi straight down the strait','Long shallow beach']},
+ {id:'limnos',n:'Keros Bay',c:'Greece',r:'Limnos',lat:39.870,lon:25.350,water:'flat',level:'beginner',dirs:['N','NE'],months:[5,6,7,8,9],tide:0,tags:['Huge shallow bay','One of the best learning spots in Greece']},
+ {id:'paros',n:'Pounda',c:'Greece',r:'Paros',lat:37.030,lon:25.230,water:'flat',level:'intermediate',dirs:['N','NE'],months:[5,6,7,8,9],tide:0,tags:['Flat between the island and Antiparos'],warn:['Ferry channel — stay clear']},
+ {id:'kouremenos',n:'Kouremenos',c:'Greece',r:'Crete',lat:35.180,lon:26.280,water:'chop',level:'intermediate',dirs:['N','NW'],months:[5,6,7,8,9],tide:0,tags:['Windiest corner of Crete','Wave on the outside']},
+ {id:'lefkada',n:'Agios Ioannis',c:'Greece',r:'Lefkada',lat:38.830,lon:20.680,water:'chop',level:'beginner',dirs:['NW','W'],months:[5,6,7,8,9],tide:0,tags:['Afternoon thermal','Windmill beach']},
+ {id:'ialyssos',n:'Ialyssos',c:'Greece',r:'Rhodes',lat:36.420,lon:28.150,water:'chop',level:'intermediate',dirs:['W','NW'],months:[5,6,7,8,9],tide:0,tags:['Rhodes town side, easier than Prasonisi'],warn:['Pebble beach — hard on gear and feet']},
+ // Cyprus
+ {id:'kourion',n:'Kourion Beach',c:'Cyprus',r:'Limassol',lat:34.665,lon:32.885,water:'chop',level:'intermediate',dirs:['W','SW'],months:[4,5,6,7,8,9],tide:0,tags:['Thermal under the ancient site'],warn:['Rocky sections — walk the launch first']},
+ {id:'softades',n:'Softades',c:'Cyprus',r:'Larnaca',lat:34.840,lon:33.570,water:'flat',level:'beginner',dirs:['W','SW'],months:[4,5,6,7,8,9],tide:0,tags:['Shallow flat bay','Main Cypriot school spot']},
+ // Croatia & the Adriatic
+ {id:'bol',n:'Zlatni Rat, Bol',c:'Croatia',r:'Brač',lat:43.260,lon:16.640,water:'chop',level:'intermediate',dirs:['W','NE'],months:[5,6,7,8,9],tide:0,tags:['Maestral down the channel','Kite either side of the cape']},
+ {id:'nin',n:'Nin',c:'Croatia',r:'Zadar',lat:44.240,lon:15.180,water:'flat',level:'beginner',dirs:['SE','NE','W'],months:[4,5,6,7,8,9],tide:0,tags:['Shallow sandy lagoon','Bura and Jugo both work'],warn:['Bura is violently gusty — sit it out if unsure']},
+ // France
+ {id:'lejai',n:'Étang du Jaï',c:'France',r:'Marseille, Provence',lat:43.400,lon:5.070,water:'flat',level:'beginner',dirs:['NW','SE'],months:[3,4,5,6,9,10,11],tide:0,inland:1,tags:['Flat lagoon by the airport','Mistral machine']},
+ {id:'latorche',n:'La Torche',c:'France',r:'Brittany',lat:47.840,lon:-4.360,water:'wave',level:'advanced',dirs:['W','SW','NW'],months:[3,4,5,6,9,10],tide:1,tags:['Atlantic swell magnet','Bay of Audierne'],warn:['Big tides change the spot completely']},
+ {id:'wissant',n:'Wissant',c:'France',r:'Hauts-de-France',lat:50.885,lon:1.665,water:'chop',level:'intermediate',dirs:['SW','W','NE'],months:[3,4,5,6,7,8,9],tide:1,tags:['Wide beach between two capes','Cold but consistent']},
+ // UK & Ireland
+ {id:'hayling',n:'Hayling Island',c:'United Kingdom',r:'Hampshire',lat:50.785,lon:-0.980,water:'chop',level:'intermediate',dirs:['SW','S','W'],months:[3,4,5,6,7,8,9,10],tide:1,tags:['Where the modern kite was developed','Harbour flats at high tide'],warn:['Fierce tidal race off the point']},
+ {id:'camber',n:'Camber Sands',c:'United Kingdom',r:'East Sussex',lat:50.930,lon:0.790,water:'flat',level:'beginner',dirs:['SW','W','S'],months:[3,4,5,6,7,8,9,10],tide:1,tags:['Vast flat sand at low tide','Buggy and land kite scene too']},
+ {id:'dollymount',n:'Dollymount Strand',c:'Ireland',r:'Dublin',lat:53.365,lon:-6.130,water:'chop',level:'intermediate',dirs:['SW','W','S'],months:[3,4,5,6,7,8,9,10],tide:1,tags:['Bull Island, ten minutes from the city'],warn:['Nature reserve — launch only in the permitted zone']},
+ // Baltic & North Sea
+ {id:'hvidesande',n:'Hvide Sande',c:'Denmark',r:'Ringkøbing Fjord',lat:55.995,lon:8.125,water:'flat',level:'beginner',dirs:['W','SW','NW'],months:[4,5,6,7,8,9],tide:0,tags:['Fjord flats on one side, North Sea on the other','Northern Europe\'s kite capital']},
+ {id:'klitmoller',n:'Klitmøller',c:'Denmark',r:'Thy',lat:57.040,lon:8.480,water:'wave',level:'advanced',dirs:['W','NW','SW'],months:[3,4,5,9,10,11],tide:0,tags:['Cold Hawaii','Reef-shaped Atlantic swell'],warn:['Cold water year round — proper rubber']},
+ {id:'hel',n:'Chałupy / Hel',c:'Poland',r:'Puck Bay',lat:54.750,lon:18.500,water:'flat',level:'beginner',dirs:['W','SW','N'],months:[5,6,7,8,9],tide:0,tags:['Shallow bay side, open sea the other','Peninsula means wind from anywhere']},
+ {id:'spo',n:'St. Peter-Ording',c:'Germany',r:'North Frisia',lat:54.310,lon:8.590,water:'flat',level:'beginner',dirs:['W','SW','NW'],months:[4,5,6,7,8,9],tide:1,tags:['Kilometres of shallow tidal sand'],warn:['Tide comes in fast across the flats']},
+ {id:'wijkaanzee',n:'Wijk aan Zee',c:'Netherlands',r:'North Holland',lat:52.490,lon:4.590,water:'wave',level:'intermediate',dirs:['SW','W','NW'],months:[3,4,5,6,9,10,11],tide:1,tags:['North Sea beach break','Storm season is the season']},
+ // Morocco
+ {id:'moulay',n:'Moulay Bouzerktoun',c:'Morocco',r:'Essaouira',lat:31.630,lon:-9.640,water:'wave',level:'advanced',dirs:['N','NE'],months:[4,5,6,7,8,9],tide:1,tags:['Point break, side-off','Legendary among wave riders'],warn:['Rocky launch and reef bottom']},
+ {id:'oualidia',n:'Oualidia',c:'Morocco',r:'Casablanca-Settat',lat:32.730,lon:-9.030,water:'flat',level:'beginner',dirs:['N','NW'],months:[4,5,6,7,8,9],tide:1,tags:['Sheltered tidal lagoon','Oyster beds and flat water']},
+ // United States — Florida & Gulf
+ {id:'crandon',n:'Crandon Park',c:'USA',r:'Key Biscayne, Florida',lat:25.710,lon:-80.155,water:'flat',level:'beginner',dirs:['E','SE','NE'],months:[11,12,1,2,3,4,5],tide:1,tags:['Flat sandbar with Miami skyline behind','Warm all winter'],warn:['Boat traffic','Kiting only in the marked zone']},
+ {id:'islamorada',n:'Islamorada',c:'USA',r:'Florida Keys',lat:24.925,lon:-80.630,water:'flat',level:'intermediate',dirs:['E','SE','NE'],months:[11,12,1,2,3,4,5],tide:1,tags:['Shallow bayside flats','Winter fronts plus trades']},
+ {id:'smathers',n:'Smathers Beach',c:'USA',r:'Key West, Florida',lat:24.550,lon:-81.770,water:'chop',level:'intermediate',dirs:['E','SE'],months:[11,12,1,2,3,4],tide:1,tags:['Southernmost kiting in the US'],warn:['Coral heads','Busy boat channel downwind']},
+ {id:'cocoabeach',n:'Cocoa Beach',c:'USA',r:'Florida',lat:28.320,lon:-80.610,water:'wave',level:'intermediate',dirs:['NE','E','N'],months:[10,11,12,1,2,3,4],tide:1,tags:['Atlantic beach break','Rocket launches offshore']},
+ {id:'fortdesoto',n:'Fort De Soto',c:'USA',r:'Tampa Bay, Florida',lat:27.630,lon:-82.735,water:'flat',level:'beginner',dirs:['W','NW','N'],months:[11,12,1,2,3,4],tide:1,tags:['Shallow lagoon inside the park'],warn:['Fierce tidal current in the pass']},
+ {id:'pensacola',n:'Pensacola Beach',c:'USA',r:'Florida Panhandle',lat:30.335,lon:-87.140,water:'chop',level:'intermediate',dirs:['S','SE','N'],months:[10,11,12,1,2,3,4],tide:0,tags:['Sugar-white sand','Sound side for flat water']},
+ // United States — Texas
+ {id:'southpadre',n:'South Padre Island',c:'USA',r:'Texas',lat:26.100,lon:-97.170,water:'flat',level:'beginner',dirs:['SE','E'],months:[3,4,5,6,7,8,9],tide:1,tags:['Laguna Madre flats','Wind almost every spring day']},
+ {id:'birdisland',n:'Bird Island Basin',c:'USA',r:'Corpus Christi, Texas',lat:27.440,lon:-97.310,water:'flat',level:'beginner',dirs:['SE','E'],months:[3,4,5,6,7,8,9],tide:1,tags:['Padre Island National Seashore','Waist deep for a mile'],warn:['Park pass required']},
+ {id:'galveston',n:'Galveston',c:'USA',r:'Texas',lat:29.280,lon:-94.800,water:'chop',level:'intermediate',dirs:['SE','S'],months:[3,4,5,6,7,8],tide:1,tags:['Gulf sea breeze','Long beach, easy access'],warn:['Strong longshore current','Jellyfish in summer']},
+ // United States — Northeast
+ {id:'westdennis',n:'West Dennis Beach',c:'USA',r:'Cape Cod, Massachusetts',lat:41.655,lon:-70.180,water:'chop',level:'intermediate',dirs:['SW','S'],months:[5,6,7,8,9],tide:1,tags:['Thermal southwest every summer afternoon','The Cape\'s main launch']},
+ {id:'napeague',n:'Napeague',c:'USA',r:'Montauk, New York',lat:41.000,lon:-72.070,water:'flat',level:'intermediate',dirs:['SW','S','NW'],months:[5,6,7,8,9],tide:1,tags:['Bay flats on one side, ocean on the other'],warn:['Cold water into June','Strong current on the bay side']},
+ {id:'brigantine',n:'Brigantine',c:'USA',r:'New Jersey',lat:39.410,lon:-74.365,water:'chop',level:'intermediate',dirs:['SW','S','NW'],months:[4,5,6,7,8,9],tide:1,tags:['Back bay flats and ocean beach','Atlantic City skyline']},
+ {id:'thirdbeach',n:'Third Beach',c:'USA',r:'Newport, Rhode Island',lat:41.510,lon:-71.245,water:'chop',level:'beginner',dirs:['SW','S'],months:[5,6,7,8,9],tide:1,tags:['Sheltered bay','Reliable summer sea breeze']},
+ // United States — Great Lakes
+ {id:'montrose',n:'Montrose Beach',c:'USA',r:'Chicago, Illinois',lat:41.965,lon:-87.635,water:'chop',level:'intermediate',dirs:['NE','N','E'],months:[4,5,6,9,10,11],tide:0,inland:1,tags:['Lake Michigan swell against the skyline'],warn:['Beach permits and seasonal closures apply']},
+ {id:'muskegon',n:'Pere Marquette',c:'USA',r:'Muskegon, Michigan',lat:43.227,lon:-86.345,water:'wave',level:'intermediate',dirs:['W','SW','NW'],months:[4,5,6,9,10,11],tide:0,inland:1,tags:['Autumn gales build real lake swell'],warn:['Cold fresh water — it saps you fast']},
+ {id:'sheboygan',n:'Sheboygan',c:'USA',r:'Wisconsin',lat:43.750,lon:-87.700,water:'wave',level:'advanced',dirs:['NE','E','S'],months:[4,5,9,10,11],tide:0,inland:1,tags:['Malibu of the Midwest','Best on autumn nor-easters']},
+ // United States — West Coast
+ {id:'crissy',n:'Crissy Field',c:'USA',r:'San Francisco, California',lat:37.805,lon:-122.465,water:'chop',level:'advanced',dirs:['W','SW'],months:[4,5,6,7,8,9],tide:1,tags:['Under the Golden Gate','Strong summer thermal'],warn:['Ebb tide pulls straight out the Gate — never ride it alone','Cold water, shipping lane']},
+ {id:'sherman',n:'Sherman Island',c:'USA',r:'Sacramento Delta, California',lat:38.045,lon:-121.760,water:'chop',level:'intermediate',dirs:['W','SW'],months:[4,5,6,7,8,9],tide:1,tags:['Delta wind machine','Warmer than the coast'],warn:['Strong river current','Barge traffic in the channel']},
+ {id:'jalama',n:'Jalama Beach',c:'USA',r:'Santa Barbara, California',lat:34.512,lon:-120.505,water:'wave',level:'advanced',dirs:['NW','W'],months:[3,4,5,6,7],tide:1,tags:['Side-off wave riding','Remote and empty'],warn:['Heavy shore break','No services, long drive in']},
+ {id:'silverstrand',n:'Silver Strand',c:'USA',r:'San Diego, California',lat:32.630,lon:-117.140,water:'chop',level:'intermediate',dirs:['W','NW'],months:[3,4,5,6],tide:1,tags:['Bay side flat, ocean side swell'],warn:['Naval restrictions — check the posted zones']},
+ {id:'pistolriver',n:'Pistol River',c:'USA',r:'Oregon',lat:42.280,lon:-124.400,water:'wave',level:'advanced',dirs:['N','NW'],months:[5,6,7,8],tide:1,tags:['Wave contest venue','Sea stacks and cold clean swell'],warn:['Rocks in the impact zone','Cold — 4/3 minimum']},
+ {id:'jettyisland',n:'Jetty Island',c:'USA',r:'Everett, Washington',lat:47.995,lon:-122.230,water:'flat',level:'beginner',dirs:['SW','S','W'],months:[5,6,7,8,9],tide:1,tags:['Warm shallow flats at low tide','Ferry access in summer'],warn:['Whole spot disappears at high tide']},
+ // Brazil — the northeast trade-wind coast
+ {id:'prea',n:'Preá',c:'Brazil',r:'Ceará',lat:-2.800,lon:-40.450,water:'chop',level:'beginner',dirs:['E','SE'],months:[7,8,9,10,11,12,1],tide:1,tags:['Long flat-ish beach next to Jeri','Downwind to Jericoacoara']},
+ {id:'tatajuba',n:'Tatajuba',c:'Brazil',r:'Ceará',lat:-2.880,lon:-40.860,water:'flat',level:'intermediate',dirs:['E','SE'],months:[7,8,9,10,11,12,1],tide:1,tags:['River lagoon behind the dunes','Almost nobody there']},
+ {id:'icaraizinho',n:'Icaraizinho de Amontada',c:'Brazil',r:'Ceará',lat:-3.020,lon:-39.630,water:'flat',level:'beginner',dirs:['E','SE'],months:[7,8,9,10,11,12,1],tide:1,tags:['Flat bay plus a lagoon','Quiet fishing village']},
+ {id:'taiba',n:'Taíba',c:'Brazil',r:'Ceará',lat:-3.510,lon:-38.900,water:'flat',level:'intermediate',dirs:['E','SE'],months:[7,8,9,10,11,12,1],tide:1,tags:['Lagoon plus a right-hand point','Close to Fortaleza']},
+ {id:'paracuru',n:'Paracuru',c:'Brazil',r:'Ceará',lat:-3.410,lon:-39.030,water:'chop',level:'intermediate',dirs:['E','SE'],months:[7,8,9,10,11,12,1],tide:1,tags:['River mouth flats','Wave on the outside']},
+ {id:'atins',n:'Atins',c:'Brazil',r:'Lençóis Maranhenses',lat:-2.580,lon:-42.750,water:'flat',level:'intermediate',dirs:['E','NE'],months:[7,8,9,10,11,12],tide:1,tags:['Kiting between desert dunes and a river','Remote — 4x4 or boat access']},
+ {id:'gostoso',n:'São Miguel do Gostoso',c:'Brazil',r:'Rio Grande do Norte',lat:-5.120,lon:-35.640,water:'flat',level:'beginner',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['Shallow flats at Praia de Tourinhos','Windier the further east you go']},
+ {id:'galinhos',n:'Galinhos',c:'Brazil',r:'Rio Grande do Norte',lat:-5.090,lon:-36.280,water:'flat',level:'intermediate',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['Sand peninsula, flat water both sides','Boat access only']},
+ {id:'cunhau',n:'Barra do Cunhaú',c:'Brazil',r:'Rio Grande do Norte',lat:-6.320,lon:-35.030,water:'flat',level:'beginner',dirs:['E','SE'],months:[8,9,10,11,12,1],tide:1,tags:['River mouth flats','Mangrove downwinders']},
+ {id:'cabofrio',n:'Cabo Frio',c:'Brazil',r:'Rio de Janeiro',lat:-22.880,lon:-42.020,water:'chop',level:'intermediate',dirs:['NE','E'],months:[10,11,12,1,2,3],tide:1,tags:['Summer nordeste','Búzios round the corner']},
+ {id:'lagoaconceicao',n:'Lagoa da Conceição',c:'Brazil',r:'Florianópolis, Santa Catarina',lat:-27.600,lon:-48.470,water:'flat',level:'beginner',dirs:['N','NE','S'],months:[9,10,11,12,1,2,3],tide:0,inland:1,tags:['Flat lagoon in the middle of the island','Warm brackish water']},
+ {id:'laguna',n:'Laguna',c:'Brazil',r:'Santa Catarina',lat:-28.480,lon:-48.780,water:'wave',level:'advanced',dirs:['N','NE','S'],months:[9,10,11,12,1,2,3],tide:1,tags:['Southern swell and strong wind','Far less crowded than the northeast'],warn:['Cold water by Brazilian standards']},
+ // Peru & Ecuador
+ {id:'mancora',n:'Máncora',c:'Peru',r:'Piura',lat:-4.100,lon:-81.050,water:'wave',level:'intermediate',dirs:['S','SW'],months:[4,5,6,7,8,9,10,11],tide:1,tags:['Warm water, side-on wind','Long right-handers']},
+ {id:'lobitos',n:'Lobitos',c:'Peru',r:'Piura',lat:-4.450,lon:-81.280,water:'wave',level:'advanced',dirs:['S','SW'],months:[4,5,6,7,8,9,10],tide:1,tags:['World-class left point','Oil-town frontier feel'],warn:['Rocky sections','Strong current on the point']},
+ {id:'santamarianita',n:'Santa Marianita',c:'Ecuador',r:'Manabí',lat:-1.050,lon:-80.850,water:'chop',level:'beginner',dirs:['S','SW'],months:[6,7,8,9,10,11,12],tide:1,tags:['Wind almost every afternoon','Ecuador\'s kite village']},
+ {id:'salinas',n:'Salinas',c:'Ecuador',r:'Santa Elena',lat:-2.200,lon:-80.980,water:'chop',level:'intermediate',dirs:['S','SW'],months:[6,7,8,9,10,11],tide:1,tags:['Big bay, easy launches','City amenities']},
+ // Chile
+ {id:'matanzas',n:'Matanzas',c:'Chile',r:'O\'Higgins',lat:-33.960,lon:-71.870,water:'wave',level:'intermediate',dirs:['SW','S'],months:[10,11,12,1,2,3],tide:1,tags:['Lagoon for flat water, bay for waves','Chile\'s kite capital'],warn:['Cold Humboldt water — 4/3 all year']},
+ {id:'pichilemu',n:'Pichilemu',c:'Chile',r:'O\'Higgins',lat:-34.390,lon:-72.020,water:'wave',level:'advanced',dirs:['SW','S'],months:[10,11,12,1,2,3],tide:1,tags:['Punta de Lobos next door','Serious Pacific swell'],warn:['Heavy waves and rocks','Cold water']},
+ {id:'bahiainglesa',n:'Bahía Inglesa',c:'Chile',r:'Atacama',lat:-27.100,lon:-70.860,water:'flat',level:'beginner',dirs:['SW','S'],months:[10,11,12,1,2,3],tide:1,tags:['Turquoise bay in the desert','Steady afternoon wind']},
+ // Argentina
+ {id:'cuestadelviento',n:'Cuesta del Viento',c:'Argentina',r:'Rodeo, San Juan',lat:-30.320,lon:-69.070,water:'flat',level:'beginner',dirs:['S','SW'],months:[10,11,12,1,2,3],tide:0,inland:1,tags:['Andean reservoir, wind every afternoon','Flat water at 2000 m altitude'],warn:['Thin air — your kite feels smaller than it is']},
+ {id:'marchiquita',n:'Mar Chiquita',c:'Argentina',r:'Buenos Aires',lat:-37.740,lon:-57.420,water:'flat',level:'beginner',dirs:['N','NE','S'],months:[10,11,12,1,2,3],tide:1,tags:['Coastal lagoon','Flat and shallow at mid tide']},
+ {id:'villagesell',n:'Villa Gesell',c:'Argentina',r:'Buenos Aires',lat:-37.260,lon:-56.970,water:'chop',level:'intermediate',dirs:['N','NE','S'],months:[10,11,12,1,2,3],tide:1,tags:['Long Atlantic beach','Summer thermal']},
+ {id:'madryn',n:'Puerto Madryn',c:'Argentina',r:'Chubut, Patagonia',lat:-42.770,lon:-65.030,water:'chop',level:'intermediate',dirs:['W','NW','SW'],months:[10,11,12,1,2,3],tide:1,tags:['Patagonian wind','Whales in the gulf in season'],warn:['Cold water and big tidal range']},
+ // Uruguay
+ {id:'lapaloma',n:'Laguna de Rocha',c:'Uruguay',r:'Rocha',lat:-34.660,lon:-54.170,water:'flat',level:'beginner',dirs:['SW','S','E'],months:[11,12,1,2,3],tide:0,tags:['Shallow coastal lagoon','Empty out of season']},
+ {id:'joseignacio',n:'José Ignacio',c:'Uruguay',r:'Maldonado',lat:-34.840,lon:-54.630,water:'chop',level:'intermediate',dirs:['SW','S','E'],months:[11,12,1,2,3],tide:1,tags:['Two beaches, one for each wind direction']},
+];
+
+/* ── 2. tiny core: registries + event bus ─────────────────────────────── */
+const bus = {};
+const Kitemap = window.Kitemap = {
+  spots: SPOTS.slice(),
+  sources: [],   // {name, fn(spot)->Promise}
+  panels: [],    // {id,title,render(ctx)->HTMLElement|null, lazy}
+  layers: [],
+  addSpots(list){ const by=new Map(this.spots.map(s=>[s.id,s])); list.forEach(s=>by.set(s.id,{...by.get(s.id),...s})); this.spots=[...by.values()]; emit('spots:change'); return this; },
+  addSource(name, fn){ this.sources.push({name,fn}); return this; },
+  addPanel(p){ this.panels.push(p); return this; },
+  addLayer(name, fn){ this.layers.push({name,fn}); return this; },
+  on(ev,fn){ (bus[ev] ||= []).push(fn); return this; },
+};
+const emit = (ev,...a)=> (bus[ev]||[]).forEach(f=>{try{f(...a)}catch(e){console.warn(ev,e)}});
+
+/* ── 3. rider profile (persisted) ─────────────────────────────────────── */
+/* Everything below is stored PER BROWSER, PRIVATE to whoever is looking.
+   Nothing here is shared, uploaded or visible to any other visitor — there is
+   no server in this app at all. window.storage exists inside Claude artifacts;
+   anywhere else we fall back to localStorage. */
+const store = {
+  async get(k){
+    if(typeof window.storage!=='undefined'){ const r = await window.storage.get(k); return r?.value ?? null; }
+    return localStorage.getItem(k);
+  },
+  async set(k,v){
+    if(typeof window.storage!=='undefined') return window.storage.set(k, v);
+    localStorage.setItem(k, v);
+  },
+};
+
+const rider = { weight:75, quiver:[7,9,12], level:'intermediate', origin:'Vienna' };
+async function loadRider(){
+  try{ const r = await store.get('rider'); if(r) Object.assign(rider, JSON.parse(r)); }catch(e){}
+  wEl.value = rider.weight; qEl.value = rider.quiver.join(', ');
+}
+async function saveRider(){ try{ await store.set('rider', JSON.stringify(rider)); }catch(e){} }
+
+/* ── 4. physics-ish: scoring + kite sizing ────────────────────────────── */
+const DIRS = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+const dirToDeg = d => DIRS.indexOf(d) * 22.5;
+const degToDir = deg => DIRS[Math.round(((deg%360)+360)%360/22.5)%16];
+const angDiff = (a,b)=>{ let d=Math.abs(a-b)%360; return d>180?360-d:d; };
+
+// size × knots ≈ 180 for a 75 kg freerider on a twintip.
+// Every logged session nudges this toward how YOU actually ride.
+const BASE_K = 180;
+function kFactor(){
+  const used = sessions.filter(s=>s.kite && s.wind);
+  if(!used.length) return BASE_K;
+  const adj = {over:0.88, good:1, under:1.12};
+  const sum = used.reduce((a,s)=> a + (s.kite*s.wind)/(s.weight/75)*(adj[s.power]||1), 0);
+  return (BASE_K*3 + sum) / (3 + used.length);   // prior of 3 phantom sessions
+}
+function kiteCall(kn, weight, quiver){
+  if(kn < 8) return {size:null, why:'No wind. 8 kn is the floor on a twintip.'};
+  const want = kFactor() * (weight/75) / kn;
+  let best=null;
+  for(const s of quiver){ const d=Math.abs(s-want)/want; if(!best||d<best.d) best={s,d}; }
+  const state = !best ? 'none' : best.s>want*1.18 ? 'over' : best.s<want*0.82 ? 'under' : 'lit';
+  return {size:best?.s ?? null, ideal:want, state, fit:best?.d ?? 1};
+}
+function dirScore(spot, deg){
+  if(deg==null || !spot.dirs?.length) return .6;
+  const best = Math.min(...spot.dirs.map(d=>angDiff(dirToDeg(d), deg)));
+  return best<=25 ? 1 : best<=45 ? .78 : best<=70 ? .45 : .12;
+}
+function scoreSpot(spot, wx){
+  if(!wx || wx.wind==null) return null;
+  const k = kiteCall(wx.wind, rider.weight, rider.quiver);
+  const power = wx.wind<8 ? 0 : Math.max(0, 100 - k.fit*150);
+  const dirS  = dirScore(spot, wx.dir)*100;
+  const gustF = wx.gust/Math.max(wx.wind,1);
+  const gustS = 100 - Math.max(0,(gustF-1.4))*130;
+  const rainS = 100 - Math.min((wx.rain||0)*40, 45);
+  const raw = power*.52 + dirS*.28 + Math.max(0,gustS)*.12 + rainS*.08;
+  return { value: Math.round(Math.max(0,Math.min(100,raw))), kite:k, gustF, dirS:dirS/100 };
+}
+const scoreColor = v => v==null?'var(--dead)': v>=72?'var(--tide)': v>=45?'var(--signal)': v>=22?'#ff9d4d':'var(--squall)';
+const verdict = (v,k) => v==null?'No data': v<20?'Stay home': v<45? (k.state==='under'?'Marginal — take the big one':'Marginal') :
+  v<72? (k.state==='over'?'Rideable, slightly overpowered':'Rideable') : k.state==='over'?'Sending it — size down':'Go now';
+
+/* ── 5. data sources (each one is a plugin) ───────────────────────────── */
+/* Point this at the Cloudflare Worker in /worker to share one edge cache across
+   every visitor; leave it '' to call Open-Meteo directly from each browser. */
+const WX_PROXY = 'https://kite-wx.codeingwithjoe.workers.dev/';   // e.g. 'https://kite-wx.yourname.workers.dev'
+const OM = (WX_PROXY || 'https://api.open-meteo.com') + '/v1/forecast';
+const live = new Map();  // spotId -> {wind,gust,dir,temp,rain,hourly,daily,at}
+
+/* Current conditions for every spot, in chunks. One 7-day hourly payload per
+   spot would be ~100k numbers at this catalogue size — far too heavy to poll,
+   so the detailed forecast is fetched per spot when you open it (below). */
+const CHUNK = 20;
+const WX_TTL   = 20*60e3;      // a reading stays usable for 20 minutes
+const WX_BUDGET = 40;          // most locations we will ask for in one sweep
+let lastWxError = null, rateLimitedUntil = 0;
+
+/* Open-Meteo bills by LOCATION, not by HTTP request: 211 coordinates in one URL
+   counts as ~211 calls against 5,000/hour. Sweeping the whole catalogue every
+   10 minutes plus once per reload is what produced the 429s. So: only fetch
+   spots the user can actually see, keep readings for 20 minutes, and persist
+   them so a reload costs nothing. */
+async function saveLive(){
+  try{
+    const rows = [...live.entries()]
+      .filter(([,v]) => v.at && Date.now()-v.at < 6*36e5)
+      .map(([k,v]) => [k, {wind:v.wind, gust:v.gust, dir:v.dir, temp:v.temp, rain:v.rain, at:v.at}]);
+    await store.set('live', JSON.stringify(rows));
+  }catch(e){}
+}
+async function loadLive(){
+  try{ (JSON.parse(await store.get('live'))||[]).forEach(([k,v]) => live.set(k, v)); }catch(e){}
+}
+
+async function wxFetch(part){
+  const url = `${OM}?latitude=${part.map(x=>x.lat).join(',')}&longitude=${part.map(x=>x.lon).join(',')}`
+    + `&current=wind_speed_10m,wind_gusts_10m,wind_direction_10m,temperature_2m`
+    + `&wind_speed_unit=kn`;
+  const res = await fetch(url);
+  if(!res.ok){
+    const err = new Error('HTTP ' + res.status);
+    err.status = res.status;
+    try{ const j = await res.json(); if(j?.reason) err.message += ' \u2014 ' + j.reason; }catch(e){}
+    throw err;
+  }
+  let js = await res.json();
+  if(!Array.isArray(js)) js = [js];
+  return js;
+}
+function absorb(part, js){
+  let n = 0;
+  js.forEach((d,k)=>{
+    const sp = part[k]; if(!sp || !d.current) return;
+    const prev = live.get(sp.id) || {};
+    live.set(sp.id, {...prev, wind:d.current.wind_speed_10m, gust:d.current.wind_gusts_10m,
+      dir:d.current.wind_direction_10m, temp:d.current.temperature_2m,
+      rain:0, at:Date.now()});
+    n++;
+  });
+  return n;
+}
+
+/* What is worth spending quota on: what is on screen, what is starred, and
+   whatever is open \u2014 nearest the middle of the map first. */
+function wxTargets(){
+  const b = HAS_MAP ? map.getBounds() : null;
+  const c = HAS_MAP ? map.getCenter() : null;
+  const pick = new Map();
+  Kitemap.spots.forEach(s => { if(!b || b.contains([s.lat, s.lon])) pick.set(s.id, s); });
+  Kitemap.spots.forEach(s => { if(watchlist.has(s.id)) pick.set(s.id, s); });
+  if(current) pick.set(current.id, current);
+  let list = [...pick.values()];
+  if(c) list.sort((a,z)=> ((a.lat-c.lat)**2+(a.lon-c.lng)**2) - ((z.lat-c.lat)**2+(z.lon-c.lng)**2));
+  const fresh = s => { const v = live.get(s.id); return v?.at && Date.now()-v.at < WX_TTL; };
+  return list.filter(s => !fresh(s)).slice(0, WX_BUDGET);
+}
+
+async function refreshAll(force){
+  if(Date.now() < rateLimitedUntil && !force){
+    setStatus(`rate limited \u00b7 retrying ${new Date(rateLimitedUntil).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}`, true);
+    return;
+  }
+  const targets = wxTargets();
+  const cached = [...live.values()].filter(v => v.at).length;
+  if(!targets.length){
+    const clock = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+    setStatus(cached ? `up to date \u00b7 ${clock}` : 'no spots in view', false);
+    renderBoard(); paintMarkers();
+    return;
+  }
+
+  setStatus(`reading ${targets.length} buoys\u2026`, false);
+  let got = 0, missed = 0;
+  lastWxError = null;
+
+  for(let i=0; i<targets.length; i+=CHUNK){
+    const part = targets.slice(i, i+CHUNK);
+    try{
+      got += absorb(part, await wxFetch(part));
+    }catch(e){
+      lastWxError = e; missed += part.length;
+      console.warn('[atlas] wx batch failed:', e.message);
+      // 429 means we are already over quota. Retrying individual spots here
+      // would spend more of the same budget \u2014 back off instead.
+      if(e.status === 429){ rateLimitedUntil = Date.now() + 10*60e3; break; }
+    }
+    if(i + CHUNK < targets.length) await new Promise(r => setTimeout(r, 150));
+  }
+
+  await saveLive();
+  const clock = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+  const anyData = [...live.values()].some(v => v.wind != null);
+  setStatus(!anyData ? `no wind data \u2014 ${lastWxError?.message || 'request blocked'}`
+          : missed ? `updated ${clock} \u00b7 ${missed} pending`
+          : `updated ${clock}`, !anyData);
+  showWxError(anyData ? null : lastWxError);
+  emit('data:refresh');
+  renderBoard(); paintMarkers(); checkAlerts(); if(current) openSpot(current, true);
+}
+
+// the heavy forecast, for one spot at a time
+Kitemap.addSource('forecast', async spot=>{
+  const u = `${OM}?latitude=${spot.lat}&longitude=${spot.lon}`
+    + `&hourly=wind_speed_10m,wind_gusts_10m,wind_direction_10m`
+    + `&daily=wind_speed_10m_max,wind_gusts_10m_max`
+    + `&wind_speed_unit=kn&forecast_days=7&timezone=auto`;
+  try{ const r = await fetch(u); if(!r.ok) return null;
+       const d = await r.json(); return {hourly:d.hourly, daily:d.daily}; }
+  catch{ return null; }
+});
+
+// marine: waves + water temperature (ocean spots only)
+Kitemap.addSource('marine', async spot=>{
+  if(spot.inland) return null;
+  const u=`https://marine-api.open-meteo.com/v1/marine?latitude=${spot.lat}&longitude=${spot.lon}&current=wave_height,wave_period,sea_surface_temperature&timezone=auto`;
+  try{ const r=await fetch(u); if(!r.ok) return null; return (await r.json()).current; }catch{ return null; }
+});
+
+// nearby amenities from OpenStreetMap.
+// Overpass is public infrastructure and rate-limits hard, so try mirrors in
+// turn and report *why* it failed rather than a blank shrug.
+const OVERPASS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
+Kitemap.addSource('poi', async spot=>{
+  const q = `[out:json][timeout:25];(`
+    + `node["tourism"~"^(hotel|hostel|guest_house|apartment|camp_site)$"](around:6000,${spot.lat},${spot.lon});`
+    + `node["amenity"~"^(restaurant|cafe|bar)$"](around:3500,${spot.lat},${spot.lon});`
+    + `node["shop"~"^(sports|surf)$"](around:6000,${spot.lat},${spot.lon});`
+    + `);out body 60;`;
+  let last = 'no response';
+  for(const ep of OVERPASS){
+    try{
+      const ctl = new AbortController();
+      const timer = setTimeout(()=>ctl.abort(), 25000);
+      const r = await fetch(ep+'?data='+encodeURIComponent(q), {signal:ctl.signal});
+      clearTimeout(timer);
+      if(!r.ok){
+        last = r.status===429 ? 'rate-limited'
+             : r.status===504 ? 'server busy'
+             : 'HTTP '+r.status;
+        continue;                                   // next mirror
+      }
+      const el = (await r.json()).elements || [];
+      const km = a => { const R=6371, dLa=(a.lat-spot.lat)*Math.PI/180, dLo=(a.lon-spot.lon)*Math.PI/180,
+        x=Math.sin(dLa/2)**2+Math.cos(spot.lat*Math.PI/180)*Math.cos(a.lat*Math.PI/180)*Math.sin(dLo/2)**2;
+        return 2*R*Math.asin(Math.sqrt(x)); };
+      return el.filter(e=>e.tags?.name)
+        .map(e=>({name:e.tags.name, kind:e.tags.tourism||e.tags.amenity||e.tags.shop, lat:e.lat, lon:e.lon, d:km(e)}))
+        .sort((a,b)=>a.d-b.d);
+    }catch(e){ last = e.name==='AbortError' ? 'timed out' : 'unreachable'; }
+  }
+  return {error:last};
+});
+
+/* ── 6. panels ────────────────────────────────────────────────────────── */
+const h = (tag, attrs, ...kids)=>{ const e=document.createElement(tag);
+  for(const [k,v] of Object.entries(attrs||{})){ if(k==='class')e.className=v; else if(k==='html')e.innerHTML=v; else if(k.startsWith('on'))e.addEventListener(k.slice(2),v); else e.setAttribute(k,v); }
+  kids.flat().forEach(c=>c!=null&&e.append(c.nodeType?c:document.createTextNode(c))); return e; };
+const card = (title, ...kids)=> h('div',{class:'card'}, title?h('span',{class:'eyebrow'},title):null, ...kids);
+
+/* SIGNATURE PANEL — the compass dial */
+Kitemap.addPanel({ id:'dial', render(ctx){
+  const {spot, wx} = ctx; const sc = scoreSpot(spot, wx);
+  const R=62, cx=69, cy=69;
+  const petal = d=>{ const a0=(dirToDeg(d)-22)*Math.PI/180, a1=(dirToDeg(d)+22)*Math.PI/180;
+    const p=(a,r)=>`${cx+Math.sin(a)*r} ${cy-Math.cos(a)*r}`;
+    return `<path d="M${p(a0,20)} L${p(a0,R)} A${R} ${R} 0 0 1 ${p(a1,R)} L${p(a1,20)} A20 20 0 0 0 ${p(a0,20)} Z" fill="rgba(255,210,63,.14)" stroke="rgba(255,210,63,.35)" stroke-width="1"/>`; };
+  const ticks = DIRS.map((d,i)=>{const a=i*22.5*Math.PI/180,r1=i%4?R-4:R-9;
+    return `<line x1="${cx+Math.sin(a)*r1}" y1="${cy-Math.cos(a)*r1}" x2="${cx+Math.sin(a)*R}" y2="${cy-Math.cos(a)*R}" stroke="${i%4?'#1d4055':'#7fa8b8'}" stroke-width="${i%4?1:1.6}"/>`;}).join('');
+  const col = scoreColor(sc?.value);
+  const needle = wx?.dir==null?'':`<g transform="rotate(${wx.dir+180} ${cx} ${cy})" style="transition:transform .6s">
+      <path d="M${cx} ${cy-R+8} l7 15 -7 -4 -7 4 Z" fill="${col}"/>
+      <line x1="${cx}" y1="${cy-R+18}" x2="${cx}" y2="${cy-26}" stroke="${col}" stroke-width="2"/></g>`;
+
+  const svg = h('div',{class:'dial', html:`<svg viewBox="0 0 138 138" width="100%" role="img"
+     aria-label="Wind ${wx?Math.round(wx.wind):'?'} knots from ${wx?degToDir(wx.dir):'?'}, score ${sc?sc.value:'unknown'}">
+     ${spot.dirs.map(petal).join('')}${ticks}
+     <circle cx="${cx}" cy="${cy}" r="26" fill="#06141f" stroke="${col}" stroke-width="1.5"/>
+     <text x="${cx}" y="${cy+3}" text-anchor="middle" font-family="ui-monospace,monospace" font-size="21" font-weight="700" fill="${col}">${sc?sc.value:'--'}</text>
+     <text x="${cx}" y="${cy+15}" text-anchor="middle" font-family="ui-monospace,monospace" font-size="7.5" fill="#4b6a7a">SCORE</text>
+     ${needle}
+     <text x="${cx}" y="12" text-anchor="middle" font-size="8" fill="#4b6a7a" font-family="ui-monospace,monospace">N</text></svg>`});
+
+  const k = sc?.kite;
+  const out = h('div',{class:'dial-wrap'}, svg,
+    h('div',{class:'readout'},
+      h('div',{class:'big num'}, wx? String(Math.round(wx.wind)) : '—', h('small',null,' kn '+(wx?degToDir(wx.dir):''))),
+      h('div',{class:'verdict', style:`color:${col}`}, sc? verdict(sc.value,k) : 'Waiting for data'),
+      h('dl',null,
+        h('dt',null,'Gusts'), h('dd',null, wx? Math.round(wx.gust)+' kn ('+ (sc? '×'+sc.gustF.toFixed(2):'') +')' : '—'),
+        h('dt',null,'Works on'), h('dd',null, spot.dirs.join(' · ')),
+        h('dt',null,'Air'), h('dd',null, wx? Math.round(wx.temp)+'°C' : '—'))));
+
+  const box = h('div',null, out);
+  if(k){
+    box.append(h('div',{class:'kite'},
+      h('div',{class:'size num'}, k.size? String(k.size):'—', h('small',null,' m²')),
+      h('p',null, k.size
+        ? `Closest match in your quiver for ${Math.round(wx.wind)} kn at ${rider.weight} kg. Ideal would be ${k.ideal.toFixed(1)} m² — you'd be ${k.state==='over'?'a touch overpowered':k.state==='under'?'underpowered, expect to work for it':'nicely lit'}.`
+        : k.why)));
+  }
+  return card('Live conditions', box);
+}});
+
+Kitemap.addPanel({ id:'timeline', async:true, async render({data}){
+  const F = data.forecast;
+  if(!F?.hourly) return null;
+  const now = Date.now(), H = F.hourly;
+  const idx = H.time.findIndex(t=> new Date(t).getTime() >= now - 36e5);
+  const from = Math.max(0, idx), to = Math.min(H.time.length, from+48);
+  const bars=[], max=Math.max(28, ...H.wind_gusts_10m.slice(from,to));
+  for(let i=from;i<to;i++){
+    const w=H.wind_speed_10m[i], g=H.wind_gusts_10m[i];
+    const k=kiteCall(w, rider.weight, rider.quiver);
+    const c = w<8?'var(--dead)': k.fit<.18?'var(--tide)': k.fit<.4?'var(--signal)':'#ff9d4d';
+    bars.push(h('i',{style:`height:${Math.max(3,g/max*100)}%;background:linear-gradient(to top, ${c} ${w/g*100}%, rgba(255,255,255,.10) ${w/g*100}%)`,
+      title:`${new Date(H.time[i]).toLocaleString([], {weekday:'short',hour:'2-digit'})} · ${Math.round(w)}–${Math.round(g)} kn ${degToDir(H.wind_direction_10m[i])}`}));
+  }
+  const lbl=i=>new Date(H.time[i]).toLocaleTimeString([], {hour:'2-digit'});
+  return card('Next 48 hours — bar = gust, fill = steady',
+    h('div',{class:'timeline'}, bars),
+    h('div',{class:'tl-axis'}, h('span',null,'now'), h('span',null,lbl(from+16)), h('span',null,lbl(from+32)), h('span',null,'+48h')));
+}});
+
+Kitemap.addPanel({ id:'outlook', async:true, async render({data}){
+  const D = data.forecast?.daily;
+  if(!D) return null;
+  const days=D.time.map((t,i)=>{
+    const v=D.wind_speed_10m_max[i], k=kiteCall(v, rider.weight, rider.quiver);
+    return h('div',{class:'day'},
+      h('div',{class:'d'}, new Date(t).toLocaleDateString([], {weekday:'short'})),
+      h('div',{class:'v num', style:`color:${v<10?'var(--dead)':k.fit<.25?'var(--tide)':'var(--signal)'}`}, String(Math.round(v))),
+      h('div',{class:'g num'}, Math.round(D.wind_gusts_10m_max[i])+'g'));
+  });
+  return card('7-day peak wind (kn)', h('div',{class:'days'}, days));
+}});
+
+Kitemap.addPanel({ id:'water', async:true, async render({spot, data}){
+  const m = data.marine;
+  const rows=[];
+  if(m){
+    if(m.sea_surface_temperature!=null) rows.push(h('span',{class:'tag'}, `Water ${Math.round(m.sea_surface_temperature)}°C · ${wetsuit(m.sea_surface_temperature)}`));
+    if(m.wave_height!=null) rows.push(h('span',{class:'tag'}, `Swell ${m.wave_height.toFixed(1)} m${m.wave_period?` @ ${Math.round(m.wave_period)} s`:''}`));
+  }
+  rows.push(h('span',{class:'tag'}, ({flat:'Flat water',chop:'Chop',wave:'Waves',lagoon:'Lagoon'})[spot.water]));
+  rows.push(h('span',{class:'tag'}, spot.tide? 'Tidal — check the table' : 'No meaningful tide'));
+  rows.push(h('span',{class:'tag'}, 'Suits '+spot.level));
+  spot.tags?.forEach(t=>rows.push(h('span',{class:'tag'},t)));
+  spot.warn?.forEach(t=>rows.push(h('span',{class:'tag warn'},'⚠ '+t)));
+  return card('The water & the rules', h('div',{class:'tags'}, rows));
+}});
+const wetsuit = t => t>=26?'boardshorts':t>=23?'shorty':t>=19?'3/2 mm':t>=15?'4/3 mm':t>=11?'5/4 + boots':'5/4, hood, gloves';
+
+Kitemap.addPanel({ id:'season', render({spot}){
+  const M='JFMAMJJASOND';
+  return card('When it blows',
+    h('div',{class:'months'}, [...Array(12)].map((_,i)=>h('i',{class: spot.months.includes(i+1)?'on':''}, M[i]))),
+    h('p',{class:'muted',style:'margin-top:8px'}, `Peak season ${spot.months.length} months a year. ${spot.months.includes(new Date().getMonth()+1)?'You are inside the season right now.':'Currently out of season — expect thin days.'}`));
+}});
+
+/* ── 6b. session log + alert state ──────────────────────────────────── */
+const sessions = [];          // {id,spot,date,wind,dir,kite,power,rating,note,weight}
+const alerts   = new Map();   // spotId -> score threshold
+
+/* Nearby. The links always work; the named lists are a bonus when Overpass
+   (OpenStreetMap's public query service) is reachable, which it often isn't. */
+Kitemap.addPanel({ id:'poi', async:true, async render({spot, data}){
+  const at = `@${spot.lat},${spot.lon},14z`;
+  const gmaps = what => `https://www.google.com/maps/search/${encodeURIComponent(what)}/${at}`;
+  const links = h('div',{class:'btn-row'},
+    [['Hotels','hotels'],['Food','restaurants'],['Kite schools','kitesurfing school'],['Groceries','supermarket']]
+      .map(([label,term])=>h('a',{class:'btn',href:gmaps(term),target:'_blank',rel:'noopener',
+        style:'text-decoration:none'}, label)));
+
+  const p = data.poi;
+  const body = h('div',null, links);
+
+  if(Array.isArray(p) && p.length){
+    const group = (label, kinds, n=5)=>{
+      const list = p.filter(x=>kinds.includes(x.kind)).slice(0,n);
+      if(!list.length) return null;
+      return h('div',{style:'margin-top:12px'},
+        h('span',{class:'eyebrow',style:'display:block;margin-bottom:6px'},label),
+        h('div',{class:'poi'}, list.map(x=>h('a',{href:`https://www.openstreetmap.org/?mlat=${x.lat}&mlon=${x.lon}#map=17/${x.lat}/${x.lon}`,
+            target:'_blank',rel:'noopener'},
+          h('span',{style:'color:var(--foam);overflow:hidden;text-overflow:ellipsis;white-space:nowrap'},x.name),
+          h('span',null, x.d<1? Math.round(x.d*1000)+' m' : x.d.toFixed(1)+' km')))));
+    };
+    [group('Sleep',['hotel','hostel','guest_house','apartment','camp_site'],6),
+     group('Eat & drink',['restaurant','cafe','bar'],6),
+     group('Gear',['sports','surf'],3)].filter(Boolean).forEach(g=>body.append(g));
+  } else if(Array.isArray(p)){
+    body.append(h('p',{class:'muted',style:'margin-top:10px'},
+      'Nothing mapped within 6 km in OpenStreetMap. Remote spot — the searches above will still find what exists.'));
+  } else {
+    body.append(h('p',{class:'muted',style:'margin-top:10px'},
+      'Named listings unavailable right now (OpenStreetMap\'s query service is '
+      + ({'rate-limited':'rate-limiting','server busy':'overloaded','timed out':'too slow','unreachable':'unreachable'}[p?.error] || 'not responding')
+      + '). The searches above work regardless.'),
+      h('button',{class:'btn',style:'margin-top:8px',
+        onclick:()=>{ srcCache.delete('poi:'+spot.id); openSpot(spot, true); }},'Retry listings'));
+  }
+  return card('Nearby', body);
+}});
+
+Kitemap.addPanel({ id:'cams', render({spot}){
+  const own = (spot.cams||[]).map(c=> c.embed
+    ? h('iframe',{src:c.embed,style:'width:100%;aspect-ratio:16/9;border:1px solid var(--line);border-radius:8px',loading:'lazy',allowfullscreen:''})
+    : h('a',{class:'btn',href:c.url,target:'_blank',rel:'noopener',style:'display:block;text-align:center;text-decoration:none'}, c.label));
+  const z = 11;
+  const links = [
+    ['Webcams near here', `https://www.windy.com/-Webcams/webcams?webcams,${spot.lat},${spot.lon},${z}`],
+    ['Wind map', `https://www.windy.com/?${spot.lat},${spot.lon},${z}`],
+    ['Local forecasts', `https://duckduckgo.com/?q=${encodeURIComponent('windguru '+spot.n+' '+spot.c)}`],
+  ];
+  return card('Eyes on the water',
+    own.length? h('div',{style:'display:flex;flex-direction:column;gap:8px;margin-bottom:9px'}, own) : null,
+    h('div',{class:'btn-row'}, links.map(([l,u])=>
+      h('a',{class:'btn',href:u,target:'_blank',rel:'noopener',style:'text-decoration:none'}, l))),
+    own.length? null : h('p',{class:'muted',style:'margin-top:8px'},'No cam registered for this spot yet — add one with cams:[{label,embed}] on the spot record.'));
+}});
+
+/* Affiliate config. Links go out clean until you fill these in.
+   Booking.com uses an ?aid= partner id plus a free-text label for reporting.
+   Airbnb has no public affiliate program — wrap() is there for whatever
+   network you end up on (Impact, Travelpayouts, Awin all hand you a
+   redirect URL that takes the destination as a query parameter). */
+const AFFILIATE = {
+  bookingAid : '',                     // Booking.com: your aid= once approved
+  label      : 'kitespot-atlas',       // free-text, shows up in partner reporting
+  // Vrbo is part of Expedia Group, so links are commissionable. Fill these in
+  // once you're approved and every Vrbo link carries your tracking.
+  vrbo       : { siteid:'', camref:'' },   // Expedia/Partnerize style params
+  wrap       : url => url,             // e.g. u => `https://tp.media/r?u=${encodeURIComponent(u)}&marker=YOURID`
+};
+const affil = url => AFFILIATE.wrap(url);
+
+/* Trip planning — real deep links, no invented prices. */
+Kitemap.addPanel({ id:'travel', render({spot}){
+  const season = spot.months, now = new Date();
+  let m = filters.month && season.includes(filters.month) ? filters.month
+        : season.includes(now.getMonth()+1) ? now.getMonth()+1 : season[0];
+  const box = h('div',null);
+  const build = ()=>{
+    const y = (m-1 < now.getMonth()) ? now.getFullYear()+1 : now.getFullYear();
+    const iso = d => d.toISOString().slice(0,10);
+    const out = new Date(Date.UTC(y, m-1, 8)), back = new Date(Date.UTC(y, m-1, 18));
+    const place = `${spot.n}, ${spot.c}`;
+    const flights = affil(`https://www.google.com/travel/flights?q=${encodeURIComponent(`Flights from ${rider.origin} to ${spot.c} on ${iso(out)} through ${iso(back)}`)}`);
+    const stay = affil(`https://www.booking.com/searchresults.html?ss=${encodeURIComponent(place)}`
+      + `&checkin=${iso(out)}&checkout=${iso(back)}&group_adults=1`
+      + (AFFILIATE.bookingAid ? `&aid=${AFFILIATE.bookingAid}&label=${encodeURIComponent(AFFILIATE.label+'-'+spot.id)}` : ''));
+    const vq = new URLSearchParams({ destination: place, startDate: iso(out), endDate: iso(back), adults: '1' });
+    if(AFFILIATE.vrbo.siteid) vq.set('siteid', AFFILIATE.vrbo.siteid);
+    if(AFFILIATE.vrbo.camref) vq.set('camref', AFFILIATE.vrbo.camref);
+    const vrbo = affil(`https://www.vrbo.com/search?${vq}`);
+    box.replaceChildren(
+      h('div',{class:'form-grid'},
+        h('div',null, h('label',{class:'f',for:'tOrigin'},'Flying from'),
+          h('input',{class:'f',id:'tOrigin',value:rider.origin, onchange:e=>{ rider.origin=e.target.value.trim()||'Vienna'; saveRider(); build(); }})),
+        h('div',null, h('label',{class:'f',for:'tMonth'},'Month'),
+          h('select',{class:'f',id:'tMonth', onchange:e=>{ m=+e.target.value; build(); }},
+            season.map(x=>h('option',{value:String(x), ...(x===m?{selected:''}:{})},
+              new Date(2000,x-1).toLocaleString([], {month:'long'})))))),
+      h('div',{class:'btn-row'},
+        h('a',{class:'btn',href:flights,target:'_blank',rel:'noopener',style:'text-decoration:none'},'Flights'),
+        h('a',{class:'btn',href:stay,target:'_blank',rel:'noopener',style:'text-decoration:none'},'Booking.com'),
+        h('a',{class:'btn',href:vrbo,target:'_blank',rel:'noopener',style:'text-decoration:none'},'Vrbo'),
+        h('a',{class:'btn',href:`https://duckduckgo.com/?q=${encodeURIComponent('kite school '+place)}`,target:'_blank',rel:'noopener',style:'text-decoration:none'},'Kite schools')),
+      h('p',{class:'muted',style:'margin-top:8px'}, `10-day window, 8–18 ${new Date(2000,m-1).toLocaleString([], {month:'long'})} ${y}. In season ${season.length} months a year.`));
+  };
+  build();
+  return card('Plan the trip', box);
+}});
+
+/* Session log — and the thing that calibrates your kite calls. */
+Kitemap.addPanel({ id:'log', render({spot, wx}){
+  const mine = sessions.filter(s=>s.spot===spot.id).sort((a,b)=>b.date-a.date);
+  const sc = scoreSpot(spot, wx);
+  const draft = { kite: sc?.kite?.size ?? rider.quiver[Math.floor(rider.quiver.length/2)], power:'good', rating:4, note:'' };
+  const box = h('div',null);
+
+  const calib = h('div',{class:'calib'});
+  const paintCalib = ()=>{ const n=sessions.filter(s=>s.kite&&s.wind).length;
+    calib.innerHTML = n
+      ? `Your power factor is <b>${Math.round(kFactor())}</b>, learned from ${n} logged session${n>1?'s':''}. Every session you log retunes every kite call on the map.`
+      : `Kite calls currently use the generic <b>180</b> power factor. Log a session and it starts learning how you actually ride.`;
+  };
+
+  const form = ()=>{
+    const kiteIn = h('input',{class:'f num',type:'number',step:'0.5',min:'3',max:'21',value:String(draft.kite), onchange:e=>draft.kite=+e.target.value});
+    const seg = h('div',{class:'seg'}, ['under','good','over'].map(p=>
+      h('button',{class:draft.power===p?'on':'', onclick:e=>{ draft.power=p; [...seg.children].forEach(c=>c.classList.toggle('on', c===e.target)); }},
+        p==='under'?'Underpowered':p==='good'?'Nicely lit':'Overpowered')));
+    const stars = h('div',{class:'stars'}, [1,2,3,4,5].map(i=>
+      h('button',{class:i<=draft.rating?'on':'', 'aria-label':i+' stars', onclick:()=>{ draft.rating=i; [...stars.children].forEach((c,k)=>c.classList.toggle('on', k<i)); }},'★')));
+    const note = h('input',{class:'f',placeholder:'How was it?', oninput:e=>draft.note=e.target.value});
+    return h('div',null,
+      h('div',{class:'form-grid'},
+        h('div',null, h('label',{class:'f'},'Kite used m²'), kiteIn),
+        h('div',null, h('label',{class:'f'},'Session'), stars)),
+      seg, h('div',{style:'height:8px'}), note, h('div',{style:'height:8px'}),
+      h('button',{class:'btn on',style:'width:100%', onclick:async()=>{
+        sessions.push({ id:Date.now(), spot:spot.id, date:Date.now(), wind: wx? Math.round(wx.wind):null,
+          dir: wx? degToDir(wx.dir):null, kite:draft.kite, power:draft.power, rating:draft.rating,
+          note:draft.note, weight:rider.weight });
+        await saveSessions(); toast('Session logged'); openSpot(spot, true);
+      }}, wx? `Log today — ${Math.round(wx.wind)} kn ${degToDir(wx.dir)}` : 'Log this session'));
+  };
+
+  const history = mine.length ? h('div',{style:'margin-top:12px'}, mine.slice(0,6).map(s=>
+    h('div',{class:'sess'},
+      h('div',{class:'l'},
+        h('div',null, '★'.repeat(s.rating) + (s.note? ' · '+s.note : '')),
+        h('div',{class:'d'}, new Date(s.date).toLocaleDateString([], {day:'2-digit',month:'short',year:'2-digit'}))),
+      h('div',{class:'r'}, `${s.kite} m² · ${s.wind??'?'} kn`, h('div',{class:'d'}, s.power))))) : null;
+
+  paintCalib();
+  box.append(calib, form());
+  if(history) box.append(history);
+  if(mine.length>1){
+    const avg = Math.round(mine.reduce((a,s)=>a+(s.wind||0),0)/mine.length);
+    box.append(h('p',{class:'muted',style:'margin-top:8px'}, `${mine.length} sessions here, averaging ${avg} kn.`));
+  }
+  return card('Session log', box);
+}});
+
+Kitemap.addPanel({ id:'actions', render({spot}){
+  const watched = watchlist.has(spot.id), inTray = tray.has(spot.id);
+  const box = h('div',null);
+  if(watched){
+    const t = alerts.get(spot.id) ?? 70;
+    const out = h('b',{class:'num',style:'color:var(--signal)'}, String(t));
+    box.append(h('div',{class:'alertbar'},
+      h('span',{style:'font-size:11px;color:var(--chart)'},'Alert at score'), out,
+      h('input',{type:'range',min:'30',max:'95',step:'5',value:String(t),
+        oninput:e=>{ out.textContent=e.target.value; alerts.set(spot.id, +e.target.value); saveWatch(); askNotify(); }})));
+  }
+  return card(null, h('div',{class:'btn-row'},
+    h('button',{class:'btn'+(watched?' on':''), onclick:()=>{ if(watched){watchlist.delete(spot.id);alerts.delete(spot.id);} else {watchlist.add(spot.id);alerts.set(spot.id,70);askNotify();} saveWatch(); openSpot(spot,true); renderBoard(); }},
+      watched?'★ On watchlist':'☆ Watch this spot'),
+    h('button',{class:'btn'+(inTray?' on':''), onclick:()=>{ inTray?tray.delete(spot.id):tray.set(spot.id,true); renderTray(); openSpot(spot,true); }}, inTray?'In compare':'Compare'),
+    h('button',{class:'btn', onclick:async()=>{ const u=location.href.split('#')[0]+'#spot='+spot.id;
+        try{ await navigator.clipboard.writeText(u); toast('Link copied'); }catch{ prompt('Copy link', u); } }}, 'Share'),
+    h('button',{class:'btn', onclick:()=>window.open(`https://www.google.com/maps/dir/?api=1&destination=${spot.lat},${spot.lon}`,'_blank')}, 'Directions')), box);
+}});
+
+/* ── 7. map ───────────────────────────────────────────────────────────── */
+const HAS_MAP = typeof L !== 'undefined' && !!L.map;
+const map = HAS_MAP ? L.map('map',{zoomControl:false, worldCopyJump:true, minZoom:2}).setView([25,5],3) : null;
+/* Basemap. Tile providers have been moving targets lately:
+   CARTO's raster tiles started requiring a key (Aug 2026), and OSM's own
+   servers block clients that can't set a User-Agent. Esri's canvas tiles are
+   keyless and don't gate on referrer, so that's the default.
+   Set BASEMAP to 'carto' (+ key) or 'osm' to switch.                        */
+const BASEMAP = 'esri';          // 'esri' | 'carto' | 'osm'
+const CARTO_KEY = '';            // free at carto.com/basemaps/apikey
+const ESRI = 'https://services.arcgisonline.com/ArcGIS/rest/services';
+
+if(HAS_MAP){
+  L.control.zoom({position:'bottomright'}).addTo(map);
+  let labels = null;
+  const base = BASEMAP==='carto' && CARTO_KEY
+    ? L.tileLayer(`https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=${CARTO_KEY}`,
+        {attribution:'&copy; OpenStreetMap &copy; CARTO · wind by Open-Meteo', maxZoom:19, subdomains:'abcd'})
+    : BASEMAP==='osm'
+    ? L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+        {attribution:'&copy; OpenStreetMap contributors · wind by Open-Meteo', maxZoom:19, className:'dark-tiles'})
+    : (labels = L.tileLayer(`${ESRI}/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`,
+        {maxZoom:19, maxNativeZoom:16, pane:'shadowPane'}),
+       L.tileLayer(`${ESRI}/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`,
+        {attribution:'Esri, HERE, Garmin, &copy; OpenStreetMap contributors · wind by Open-Meteo',
+         maxZoom:19, maxNativeZoom:16}));
+  base.addTo(map);
+  if(labels) labels.addTo(map);
+  // closer zoom swaps to imagery so launches are readable
+  const sat = L.tileLayer(`${ESRI}/World_Imagery/MapServer/tile/{z}/{y}/{x}`, {attribution:'Esri', maxZoom:19, opacity:0});
+  sat.addTo(map);
+  map.on('zoomend', ()=> sat.setOpacity(map.getZoom()>=11 ? 1 : 0));
+}
+
+const markers = new Map();
+function markerHTML(spot){
+  const wx=live.get(spot.id), sc=scoreSpot(spot,wx), col=scoreColor(sc?.value);
+  const rot = wx?.dir!=null ? wx.dir+180 : 0;
+  return `<div class="ring" style="border-color:${col}">
+    <svg class="arrow" width="14" height="14" viewBox="0 0 14 14" style="transform:rotate(${rot}deg)">
+      <path d="M7 1 L10.4 12 L7 9.4 L3.6 12 Z" fill="${col}"/></svg>
+    </div><div class="val" style="color:${col};margin-top:1px">${sc?sc.value:'–'}</div>`;
+}
+function paintMarkers(){
+  if(!HAS_MAP) return;
+  Kitemap.spots.forEach(spot=>{
+    let m = markers.get(spot.id);
+    const icon = L.divIcon({className:'spot-mk'+(current?.id===spot.id?' sel':''), html:markerHTML(spot), iconSize:[34,46], iconAnchor:[17,17]});
+    if(!m){ m = L.marker([spot.lat,spot.lon],{icon, title:spot.n}).addTo(map).on('click',()=>openSpot(spot)); markers.set(spot.id,m); }
+    else m.setIcon(icon);
+    m.setOpacity(passesFilter(spot)?1:0.18);
+  });
+}
+Kitemap.addLayer('spots', ()=>null); // core layer, registered for symmetry
+
+/* ── 8. search index, filters, board, tray ───────────────────────────── */
+
+/* Fold accents and punctuation so "alacati" finds Alaçatı and "cesme" finds Çeşme. */
+const norm = s => (s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+  .toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+const toks = s => norm(s).split(' ').filter(Boolean);
+
+/* Words that carry no signal in a spot query — dropped so "best flat water in
+   egypt" doesn't fail on "best" and "in". */
+const STOP = new Set(toks('best good great nice in on at the a an of for with near around me my is are where when do i can to and or some any spot spots place places kite kiting kitesurf kitesurfing kiteboard kiteboarding surf trip go going find show'));
+
+const COUNTRY_ALIAS = {
+  'Spain':'spanish espana', 'France':'french', 'Italy':'italian', 'Greece':'greek hellas',
+  'Türkiye':'turkey turkish', 'Netherlands':'dutch holland', 'Germany':'german deutschland',
+  'Austria':'austrian osterreich', 'Morocco':'moroccan maroc', 'South Africa':'south african',
+  'Tanzania':'tanzanian', 'Tunisia':'tunisian', 'Egypt':'egyptian',
+  'Cape Verde':'cabo verde verdean', 'Brazil':'brazilian brasil', 'Dominican Rep.':'dominican republic',
+  'Mexico':'mexican baja', 'USA':'united states america american us', 'Aruba':'caribbean abc',
+  'Bonaire':'caribbean abc', 'Peru':'peruvian', 'Vietnam':'vietnamese', 'Philippines':'philippine filipino',
+  'Thailand':'thai', 'Sri Lanka':'lankan ceylon', 'Indonesia':'indonesian', 'Australia':'australian aussie oz',
+  'New Caledonia':'pacific caledonie',
+  'French Polynesia':'polynesia tahitian pacific society islands',
+  'Guadeloupe':'french antilles caribbean gwada', 'Martinique':'french antilles caribbean madinina',
+  'Saint Martin':'sint maarten french antilles caribbean', 'Antigua':'antilles caribbean',
+  'Barbados':'antilles caribbean bajan', 'St Vincent & Grenadines':'grenadines antilles caribbean svg',
+  'Curaçao':'curacao caribbean abc antilles', 'Turks & Caicos':'caribbean tci',
+  'Puerto Rico':'caribbean antilles boricua', 'Jamaica':'jamaican caribbean antilles',
+  'Cuba':'cuban caribbean antilles', 'Venezuela':'venezuelan caribbean',
+  'Colombia':'colombian caribbean',
+  'New Zealand':'kiwi aotearoa nz', 'Vanuatu':'melanesia pacific', 'Fiji':'fijian melanesia pacific',
+  'Cook Islands':'pacific polynesia rarotonga', 'Samoa':'samoan pacific polynesia',
+  'Tonga':'tongan pacific polynesia', 'Guam':'micronesia pacific mariana',
+  'N. Mariana Is.':'northern mariana micronesia pacific saipan',
+  'Marshall Islands':'micronesia pacific atoll marshalls', 'Kiribati':'micronesia pacific gilbert atoll',
+  'Japan':'japanese nippon', 'China':'chinese prc', 'Taiwan':'taiwanese formosa',
+  'India':'indian', 'Maldives':'maldivian indian ocean', 'Oman':'omani arabia arabian',
+  'UAE':'emirates united arab arabia', 'Philippines':'philippine filipino pacific',
+  'Portugal':'portuguese', 'Cyprus':'cypriot', 'Croatia':'croatian hrvatska adriatic',
+  'Denmark':'danish scandinavia', 'Poland':'polish polska',
+  'United Kingdom':'uk britain british england english gb', 'Ireland':'irish eire',
+  'Chile':'chilean patagonia andes', 'Argentina':'argentinian argentine patagonia',
+  'Uruguay':'uruguayan', 'Ecuador':'ecuadorian',
+};
+const REGION_ALIAS = {
+  'Fuerteventura':'canary canaries', 'Lanzarote':'canary canaries', 'Gran Canaria':'canary canaries',
+  'Tenerife':'canary canaries', 'Sinai':'sinai', 'Red Sea':'egypt',
+  'Ceará':'northeast brazil nordeste fortaleza', 'Rio Grande do Norte':'northeast brazil nordeste natal',
+  'Lençóis Maranhenses':'maranhao northeast brazil nordeste', 'Santa Catarina':'south brazil',
+  'Florianópolis, Santa Catarina':'floripa south brazil', 'Rio de Janeiro':'brazil buzios',
+  'Piura':'peru north', 'Manabí':'ecuador manta', 'Santa Elena':'ecuador',
+  "O'Higgins":'chile central santiago', 'Atacama':'chile desert north',
+  'Rodeo, San Juan':'argentina andes', 'Chubut, Patagonia':'argentina patagonia',
+  'Rocha':'uruguay', 'Maldonado':'uruguay punta del este',
+  'Baltic':'baltic sea', 'Zeeland':'north sea', 'Cape Town':'western cape', 'Maui':'hawaii hawaiian',
+  'Rhodes':'dodecanese aegean', 'Karpathos':'dodecanese aegean', 'Naxos':'cyclades aegean',
+  'Perth WA':'western australia fremantle',
+  'Oahu':'hawaii hawaiian honolulu', 'Kauai':'hawaii hawaiian', 'Big Island':'hawaii hawaiian kona',
+  'Tahiti':'polynesia society islands papeete', 'Moorea':'polynesia society islands',
+  'Bora Bora':'polynesia society islands', 'Grande-Terre':'guadeloupe caribbean',
+  'Cap Chevalier':'martinique sainte anne', 'Le Vauclin':'martinique',
+  'Orient Bay':'saint martin sint maarten', 'Providenciales':'provo turks caicos',
+  'Isla Margarita':'margarita venezuela', 'Archipiélago':'los roques venezuela',
+  'La Guajira':'guajira colombia', 'Christ Church':'barbados',
+  'Okinawa':'ryukyu islands japan', 'Efate':'vanuatu port vila', 'Nadi':'fiji viti levu',
+  'Mamanuca Islands':'fiji namotu', 'Rarotonga':'cook islands', 'Aitutaki':'cook islands',
+  'Upolu':'samoa apia', 'Tongatapu':'tonga nukualofa', 'Saipan':'northern mariana micronesia',
+  'Majuro':'marshall islands micronesia', 'South Tarawa':'kiribati micronesia',
+  'Bay of Plenty':'new zealand tauranga', 'Penghu Islands':'taiwan',
+  'Kaafu Atoll':'maldives male', 'Ninh Thuận':'vietnam', 'Bà Rịa':'vietnam',
+  'North Carolina':'outer banks obx eastcoast', 'Florida Keys':'keys florida',
+  'Key West, Florida':'florida keys southernmost', 'Key Biscayne, Florida':'miami dade florida',
+  'Tampa Bay, Florida':'tampa st petersburg florida gulfcoast',
+  'Florida Panhandle':'pensacola gulfcoast florida', 'Corpus Christi, Texas':'texas gulfcoast padre',
+  'Cape Cod, Massachusetts':'new england eastcoast', 'Montauk, New York':'long island new york eastcoast',
+  'Newport, Rhode Island':'new england eastcoast', 'New Jersey':'jersey shore eastcoast',
+  'Chicago, Illinois':'greatlakes lake michigan midwest',
+  'Muskegon, Michigan':'greatlakes lake michigan midwest',
+  'Wisconsin':'greatlakes lake michigan midwest',
+  'San Francisco, California':'bay area california westcoast',
+  'Sacramento Delta, California':'delta california westcoast',
+  'Santa Barbara, California':'california westcoast', 'San Diego, California':'california westcoast',
+  'Oregon':'westcoast pacificnorthwest', 'Everett, Washington':'seattle puget sound pacificnorthwest westcoast', 'Neusiedler See':'burgenland lake neusiedl',
+};
+const WATER_WORDS = { flat:'flat flatwater butter smooth shallow', lagoon:'lagoon flat shallow standing',
+                      chop:'chop choppy bumpy', wave:'wave waves swell surf downwind' };
+const LEVEL_WORDS = { beginner:'beginner beginners learn learning school easy safe first',
+                      intermediate:'intermediate improver progressing',
+                      advanced:'advanced expert experienced heavy strong gnarly' };
+const DIR_WORDS = { N:'north', NE:'northeast', E:'east', SE:'southeast', S:'south', SW:'southwest', W:'west', NW:'northwest',
+                    NNE:'north northeast', ENE:'east northeast', ESE:'east southeast', SSE:'south southeast',
+                    SSW:'south southwest', WSW:'west southwest', WNW:'west northwest', NNW:'north northwest' };
+const MONTH_WORDS = [...Array(12)].map((_,i)=>
+  norm(new Date(2000,i).toLocaleString('en',{month:'long'})+' '+new Date(2000,i).toLocaleString('en',{month:'short'})));
+
+/* Which body of water a spot sits on, from its coordinates. Rough boxes —
+   good enough for "mediterranean" or "red sea" to mean something in search. */
+const SEAS = [
+  ['mediterranean med',       30, 46,   -6,  36],
+  ['redsea',                  12, 30,   32,  44],
+  ['baltic balticsea',        53, 66,    9,  30],
+  ['northsea',                50, 62,   -4,   9],
+  ['caribbean antilles',       8, 27,  -88, -59],
+  ['indianocean',            -40, 25,   38, 106],
+  ['indianocean',            -36,-20,  112, 120],
+  ['pacific pacificocean',   -50, 32,  120, 180],
+  ['pacific pacificocean',   -50, 32, -180,-120],
+  ['atlantic atlanticocean', -60, 70,  -80,  -5],
+  ['atlantic atlanticocean', -40, 40,  -20,   0],
+  ['southamerica',          -56, 12.3, -82, -34],
+];
+/* Multi-word names the query must not be allowed to split apart. */
+const PHRASES = [['great lakes','greatlakes'],['south america','southamerica'],['east coast','eastcoast'],['west coast','westcoast'],
+  ['gulf coast','gulfcoast'],['pacific northwest','pacificnorthwest'],['north sea','northsea'],['red sea','redsea'],['baltic sea','balticsea'],
+  ['indian ocean','indianocean'],['pacific ocean','pacificocean'],['atlantic ocean','atlanticocean']];
+const seaWords = (lat,lon) => SEAS
+  .filter(([,s0,s1,w0,w1])=> lat>=s0 && lat<=s1 && lon>=w0 && lon<=w1)
+  .flatMap(([w])=>toks(w));
+
+/* Four weighted fields per spot. A term can match any of them. */
+function indexSpot(s){
+  const name  = new Set([...toks(s.n), ...toks(s.id)]);
+  const place = new Set([...toks(s.c), ...toks(s.r), ...toks(COUNTRY_ALIAS[s.c]||''), ...toks(REGION_ALIAS[s.r]||'')]);
+  const tag   = new Set([...(s.tags||[]), ...(s.warn||[])].flatMap(toks).filter(t=>t.length>2));
+  const attr  = new Set([
+    ...toks(WATER_WORDS[s.water]||s.water), ...toks(LEVEL_WORDS[s.level]||s.level),
+    ...s.dirs.flatMap(d=>toks(d+' '+(DIR_WORDS[d]||''))),
+    ...(s.tide?['tide','tidal']:[]), ...(s.inland?['lake','inland','freshwater']:['ocean','saltwater']),
+    ...s.months.flatMap(m=>toks(MONTH_WORDS[m-1])),
+    ...seaWords(s.lat, s.lon),
+  ]);
+  return {name, place, tag, attr, text:norm(s.n+' '+s.r+' '+s.c), months:new Set(s.months)};
+}
+const INDEX = new Map(Kitemap.spots.map(s=>[s.id, indexSpot(s)]));
+Kitemap.on('spots:change', ()=> Kitemap.spots.forEach(s=>{ if(!INDEX.has(s.id)) INDEX.set(s.id, indexSpot(s)); }));
+
+/* Bounded edit distance — bails out as soon as it exceeds max. */
+function lev(a,b,max){
+  if(Math.abs(a.length-b.length)>max) return max+1;
+  let prev=[...Array(b.length+1).keys()];
+  for(let i=1;i<=a.length;i++){
+    const cur=[i]; let best=i;
+    for(let j=1;j<=b.length;j++){
+      cur[j]=Math.min(prev[j]+1, cur[j-1]+1, prev[j-1]+(a[i-1]===b[j-1]?0:1));
+      if(cur[j]<best) best=cur[j];
+    }
+    if(best>max) return max+1;
+    prev=cur;
+  }
+  return prev[b.length];
+}
+
+/* How well does one query term hit one field? 1 exact, 0.85 prefix, 0.6 inside, 0.45 typo. */
+function termHit(term, set){
+  if(set.has(term)) return {q:1, tok:term};
+  let best=null;
+  for(const t of set){
+    // prefix match, but only between tokens long enough to mean something —
+    // otherwise the "E" wind sector matches every query starting with an e
+    const ratio = Math.min(term.length,t.length)/Math.max(term.length,t.length);
+    if(term.length>=3 && t.startsWith(term)){          // typed the start of a longer name
+      const q = 0.7 + 0.15*ratio; if(!best||q>best.q) best={q, tok:t};
+      continue;
+    }
+    if(t.length>=4 && term.startsWith(t) && ratio>=0.7){ // index token is the shorter one — keep tight
+      const q = 0.85*ratio; if(!best||q>best.q) best={q, tok:t};
+      continue;
+    }
+    if(term.length>=4 && t.length>=4 && t.includes(term) && (!best||best.q<0.6)) best={q:0.6, tok:t};
+  }
+  if(best) return best;
+  if(term.length<4) return null;                       // too short to guess at
+  const max = term.length>=7 ? 2 : 1;
+  for(const t of set){ if(Math.abs(t.length-term.length)<=max && lev(term,t,max)<=max) return {q:0.45, tok:t}; }
+  return null;
+}
+
+const FIELD_W = {name:1, place:0.8, tag:0.55, attr:0.5};
+/* Every term must hit something (AND). Relevance is the sum of the best hits. */
+function relevance(spot, terms){
+  if(!terms.length) return {score:0, why:null};
+  const idx = INDEX.get(spot.id); if(!idx) return null;
+  let total=0, why=null, whyQ=0;
+  for(const term of terms){
+    let bestQ=0, bestTok=null, bestField=null;
+    for(const f of ['name','place','tag','attr']){
+      const hit = termHit(term, idx[f]);
+      if(!hit) continue;
+      // if this term matched something solidly somewhere in the catalogue,
+      // don't let a typo guess compete with it ("austria" is not "australia")
+      if(hit.q<0.5 && filters.solid.has(term)) continue;
+      const q = hit.q*FIELD_W[f]; if(q>bestQ){ bestQ=q; bestTok=hit.tok; bestField=f; }
+    }
+    if(!bestQ) return null;                            // this term matched nothing → spot is out
+    total += bestQ;
+    if(bestField!=='name' && bestQ>whyQ){ whyQ=bestQ; why=bestTok; }
+  }
+  let score = total/terms.length;
+  if(filters.qnorm.length>3 && idx.text.includes(filters.qnorm)) score += 0.35;  // "bora bora" is Bora Bora
+  return {score, why};
+}
+
+const filters = { water:null, month:null, q:'', qnorm:'', terms:[], solid:new Set() };
+const watchlist = new Set();
+const tray = new Map();
+function setQuery(raw){
+  filters.q = raw;
+  filters.qnorm = norm(raw);
+  let folded = filters.qnorm;
+  for(const [phrase, token] of PHRASES) folded = folded.split(phrase).join(token);
+  const all = folded.split(' ').filter(Boolean);
+  const kept = all.filter(t=>!STOP.has(t));
+  filters.terms = kept.length ? kept : all;            // don't wipe a query that is all stopwords
+  filters.solid = new Set();
+  for(const term of filters.terms){
+    for(const s of Kitemap.spots){
+      const idx = INDEX.get(s.id); if(!idx) continue;
+      if(['name','place','tag','attr'].some(f=>{ const x=termHit(term, idx[f]); return x && x.q>=0.7; })){
+        filters.solid.add(term); break;
+      }
+    }
+  }
+}
+function passesFilter(s){
+  if(filters.water && s.water!==filters.water) return false;
+  if(filters.month && !s.months.includes(filters.month)) return false;
+  if(filters.terms.length && !relevance(s, filters.terms)) return false;
+  return true;
+}
+function ranked(){
+  const searching = filters.terms.length>0;
+  return Kitemap.spots.map(s=>{
+    const rel = searching ? relevance(s, filters.terms) : {score:0, why:null};
+    if(!rel) return null;
+    if(filters.water && s.water!==filters.water) return null;
+    if(filters.month && !s.months.includes(filters.month)) return null;
+    return {s, rel, sc:scoreSpot(s, live.get(s.id)), wx:live.get(s.id)};
+  }).filter(Boolean).sort((a,b)=>{
+    if(searching && Math.abs(a.rel.score-b.rel.score) > 0.01) return b.rel.score-a.rel.score;
+    if(!searching){ const aw=watchlist.has(a.s.id)?1:0, bw=watchlist.has(b.s.id)?1:0; if(aw!==bw) return bw-aw; }
+    return (b.sc?.value ?? -1)-(a.sc?.value ?? -1);
+  });
+}
+const boardEl=document.getElementById('board');
+function renderBoard(){
+  const list = ranked();
+  const searching = filters.terms.length>0;
+  if(!list.length){
+    boardEl.replaceChildren(h('div',{style:'padding:14px 16px'},
+      h('p',{class:'muted'}, searching
+        ? `Nothing matches "${filters.q}". Try a country, a spot name, or what you want to ride — "flat water", "waves", "beginner lagoon".`
+        : 'No spots match those filters. Clear a chip to widen it.')));
+  } else {
+    boardEl.replaceChildren(...list.map(({s,rel,sc,wx})=>{
+      const col=scoreColor(sc?.value);
+      const sub = searching && rel.why
+        ? `${s.c} · matched "${rel.why}"`
+        : s.c + ' · ' + s.water + (sc?.kite?.size? ' · '+sc.kite.size+'m' : '');
+      return h('button',{class:'row', 'aria-current': current?.id===s.id, onclick:()=>openSpot(s)},
+        h('div',{class:'score', style:`color:${col}`}, sc?String(sc.value):'–'),
+        h('div',{style:'min-width:0'},
+          h('div',{class:'nm'}, (watchlist.has(s.id)?'★ ':'')+s.n),
+          h('div',{class:'sub'}, sub)),
+        h('div',{class:'kn'}, wx?Math.round(wx.wind)+'kn':'—', h('b',null, wx?degToDir(wx.dir):'')));
+    }));
+  }
+  document.getElementById('boardTitle').textContent =
+    searching ? `${list.length} match${list.length===1?'':'es'} — best first`
+    : filters.month ? `Best in ${new Date(2000, filters.month-1).toLocaleString([], {month:'long'})}` : 'Firing right now';
+  document.getElementById('spotCount').textContent = Kitemap.spots.length;
+}
+const trayEl=document.getElementById('tray');
+function renderTray(){
+  trayEl.classList.toggle('show', tray.size>0);
+  trayEl.replaceChildren(...[...tray.keys()].map(id=>{
+    const s=Kitemap.spots.find(x=>x.id===id), wx=live.get(id), sc=scoreSpot(s,wx);
+    return h('button',{class:'tcard', onclick:()=>openSpot(s)},
+      h('div',{class:'nm'},s.n),
+      h('div',{class:'v num',style:`color:${scoreColor(sc?.value)}`}, sc?String(sc.value):'–'),
+      h('div',{class:'s'}, wx? Math.round(wx.wind)+'kn '+degToDir(wx.dir):'—'));
+  }), h('button',{class:'btn',style:'align-self:center;margin-left:4px', onclick:()=>{tray.clear();renderTray();}},'Clear'));
+}
+
+/* ── 9. detail view ───────────────────────────────────────────────────── */
+let current=null;
+const srcCache = new Map();
+const detail=document.getElementById('detail'), panelsEl=document.getElementById('panels');
+async function openSpot(spot, keepView){
+  current = spot;
+  document.getElementById('dRegion').textContent = spot.r + ' · ' + spot.c;
+  document.getElementById('dName').textContent = spot.n;
+  detail.classList.add('open'); detail.setAttribute('aria-hidden','false');
+  if(!keepView){ if(HAS_MAP) map.flyTo([spot.lat,spot.lon], Math.max(map.getZoom(),12), {duration:.9}); history.replaceState(null,'','#spot='+spot.id); }
+  paintMarkers(); renderBoard(); emit('spot:select', spot);
+
+  const ctx = { spot, wx:live.get(spot.id), data:{} };
+  // sync panels first so the view never feels empty
+  panelsEl.replaceChildren(...Kitemap.panels.filter(p=>!p.async).map(p=>p.render(ctx)).filter(Boolean));
+  const placeholders = Kitemap.panels.filter(p=>p.async).map(p=>{ const ph=card(null, h('p',{class:'muted'},'Loading…')); panelsEl.append(ph); return {p,ph}; });
+  // then fire every registered source in parallel
+  await Promise.all(Kitemap.sources.map(async src=>{
+    const key = src.name+':'+spot.id, hit = srcCache.get(key);
+    if(hit && Date.now()-hit.t < 15*60e3){ ctx.data[src.name]=hit.v; return; }
+    const v = await src.fn(spot).catch(()=>null);
+    srcCache.set(key, {v, t:Date.now()}); ctx.data[src.name]=v;
+  }));
+  if(current!==spot) return;
+  for(const {p,ph} of placeholders){ const el = await p.render(ctx); ph.replaceWith(el || document.createComment(p.id)); }
+}
+function closeSpot(){ current=null; detail.classList.remove('open'); detail.setAttribute('aria-hidden','true'); history.replaceState(null,'','#'); paintMarkers(); renderBoard(); }
+document.getElementById('close').onclick = closeSpot;
+document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeSpot(); });
+
+/* ── 10. chrome wiring ────────────────────────────────────────────────── */
+const wEl=document.getElementById('rWeight'), qEl=document.getElementById('rQuiver');
+const setStatus=(t,stale)=>{ document.getElementById('statusTxt').textContent=t; document.getElementById('status').classList.toggle('stale',!!stale); };
+function toast(msg){ const t=h('div',{style:'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--signal);color:#06141f;font:600 12px var(--sans);padding:8px 14px;border-radius:20px;z-index:2000'},msg);
+  document.body.append(t); setTimeout(()=>t.remove(),1600); }
+async function saveWatch(){ try{ await store.set('watchlist', JSON.stringify({list:[...watchlist], alerts:[...alerts]})); }catch(e){} }
+
+const waterEl=document.getElementById('waterChips');
+[['flat','Flat'],['lagoon','Lagoon'],['chop','Chop'],['wave','Wave']].forEach(([v,l])=>
+  waterEl.append(h('button',{class:'chip','aria-pressed':'false', onclick:e=>{
+    filters.water = filters.water===v?null:v;
+    [...waterEl.children].forEach(c=>c.setAttribute('aria-pressed', c===e.target && filters.water===v));
+    renderBoard(); paintMarkers(); }}, l)));
+/* Month is a trip-planning filter: it keeps only spots whose season covers that
+   month, and the detail view's flight search picks it up. Default is off. */
+const monthSel=document.getElementById('monthSel');
+monthSel.append(h('option',{value:'0'},'Any month — rank by live wind'));
+[...Array(12)].forEach((_,i)=> monthSel.append(
+  h('option',{value:String(i+1)}, new Date(2000,i).toLocaleString('en',{month:'long'}))));
+monthSel.addEventListener('change', e=>{ filters.month = +e.target.value || null; renderBoard(); paintMarkers(); });
+document.getElementById('search').addEventListener('input', e=>{ setQuery(e.target.value); renderBoard(); paintMarkers(); });
+
+const reRide = ()=>{ rider.weight = Math.max(30, +wEl.value||75);
+  rider.quiver = (qEl.value.match(/\d+(\.\d+)?/g)||['7','9','12']).map(Number).sort((a,b)=>a-b);
+  saveRider(); emit('rider:change', rider); renderBoard(); paintMarkers(); renderTray(); if(current) openSpot(current,true); };
+wEl.addEventListener('change', reRide); qEl.addEventListener('change', reRide);
+
+document.getElementById('railGrab').onclick = ()=> document.getElementById('rail').classList.toggle('up');
+
+/* ── 10b. animated wind field ─────────────────────────────────────────
+   Samples a coarse grid over whatever you're looking at, then advects
+   particles through it. One request per view change, cached until you move. */
+const WindField = (()=>{
+  const NX=10, NY=6, COUNT=1100, LIFE=90, STEP=0.30;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let cv, ctx, parts=[], raf=null, grid=null, live_=true, busy=false, tid=null, key='';
+
+  const ramp = s => s<8?'rgba(75,106,122,.55)' : s<16?'rgba(42,211,168,.62)' : s<25?'rgba(255,210,63,.68)'
+                   : s<34?'rgba(255,157,77,.72)' : 'rgba(255,95,86,.75)';
+
+  function mount(){
+    cv = document.createElement('canvas'); cv.id='windCanvas';
+    map.getPanes().overlayPane.appendChild(cv);
+    ctx = cv.getContext('2d');
+    map.on('move', place);
+    map.on('movestart zoomstart', stop);
+    map.on('moveend zoomend resize', ()=>{ size(); schedule(); });
+    size(); schedule();
+  }
+  const place = ()=> L.DomUtil.setPosition(cv, map.containerPointToLayerPoint([0,0]));
+  function size(){ const s=map.getSize(); cv.width=s.x; cv.height=s.y; cv.style.width=s.x+'px'; cv.style.height=s.y+'px'; place(); }
+
+  function schedule(){ clearTimeout(tid); tid=setTimeout(load, 550); }
+
+  async function load(){
+    if(!live_ || busy) return;
+    const b = map.getBounds().pad(0.12);
+    const lat0=Math.max(-84,b.getSouth()), lat1=Math.min(84,b.getNorth());
+    const lon0=b.getWest(), lon1=b.getEast();
+    const k = [lat0,lat1,lon0,lon1].map(v=>v.toFixed(1)).join(',');
+    if(k===key && grid){ start(); return; }
+    busy=true;
+    const lats=[], lons=[];
+    for(let j=0;j<NY;j++) for(let i=0;i<NX;i++){
+      lats.push((lat0+(lat1-lat0)*j/(NY-1)).toFixed(3));
+      lons.push((((lon0+(lon1-lon0)*i/(NX-1))+540)%360-180).toFixed(3));
+    }
+    try{
+      const r = await fetch(`${OM}?latitude=${lats.join(',')}&longitude=${lons.join(',')}&current=wind_speed_10m,wind_direction_10m&wind_speed_unit=kn`);
+      let js = await r.json(); if(!Array.isArray(js)) js=[js];
+      const u=new Float32Array(NX*NY), v=new Float32Array(NX*NY), sp=new Float32Array(NX*NY);
+      js.forEach((d,i)=>{ const s=d.current?.wind_speed_10m ?? 0, a=(d.current?.wind_direction_10m ?? 0)*Math.PI/180;
+        u[i]=-s*Math.sin(a); v[i]=-s*Math.cos(a); sp[i]=s; });   // meteorological "from" → vector "to"
+      grid={lat0,lat1,lon0,lon1,u,v,sp}; key=k;
+      start();
+    }catch(e){ /* keep the last field */ }
+    busy=false;
+  }
+
+  function sample(px,py){
+    if(!grid) return null;
+    const ll = map.containerPointToLatLng([px,py]);
+    const fx=(ll.lng-grid.lon0)/(grid.lon1-grid.lon0)*(NX-1);
+    const fy=(ll.lat-grid.lat0)/(grid.lat1-grid.lat0)*(NY-1);
+    if(!(fx>=0&&fy>=0&&fx<=NX-1&&fy<=NY-1)) return null;
+    const i=Math.min(NX-2,fx|0), j=Math.min(NY-2,fy|0), tx=fx-i, ty=fy-j;
+    const at=(a,ii,jj)=>a[jj*NX+ii];
+    const mix=a=> (at(a,i,j)*(1-tx)+at(a,i+1,j)*tx)*(1-ty) + (at(a,i,j+1)*(1-tx)+at(a,i+1,j+1)*tx)*ty;
+    return {u:mix(grid.u), v:mix(grid.v), s:mix(grid.sp)};
+  }
+
+  const seed = p => { p.x=Math.random()*cv.width; p.y=Math.random()*cv.height; p.a=Math.random()*LIFE|0; };
+
+  function statics(){                       // reduced-motion: one static arrow field
+    ctx.clearRect(0,0,cv.width,cv.height);
+    for(let y=26;y<cv.height;y+=44) for(let x=26;x<cv.width;x+=44){
+      const w=sample(x,y); if(!w||w.s<2) continue;
+      const n=Math.hypot(w.u,w.v)||1, dx=w.u/n*13, dy=-w.v/n*13;
+      ctx.strokeStyle=ramp(w.s); ctx.lineWidth=1.4;
+      ctx.beginPath(); ctx.moveTo(x-dx,y-dy); ctx.lineTo(x+dx,y+dy); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x+dx,y+dy,1.8,0,7); ctx.fillStyle=ramp(w.s); ctx.fill();
+    }
+  }
+
+  function frame(){
+    ctx.globalCompositeOperation='destination-out';
+    ctx.fillStyle='rgba(0,0,0,.09)'; ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.globalCompositeOperation='source-over';
+    ctx.lineWidth=1.15; ctx.lineCap='round';
+    for(const p of parts){
+      const w=sample(p.x,p.y);
+      if(!w || ++p.a>LIFE || p.x<-20||p.y<-20||p.x>cv.width+20||p.y>cv.height+20){ seed(p); continue; }
+      const nx=p.x+w.u*STEP, ny=p.y-w.v*STEP;
+      ctx.strokeStyle=ramp(w.s);
+      ctx.beginPath(); ctx.moveTo(p.x,p.y); ctx.lineTo(nx,ny); ctx.stroke();
+      p.x=nx; p.y=ny;
+    }
+    raf=requestAnimationFrame(frame);
+  }
+
+  function start(){
+    if(!live_||!grid) return;
+    stop();
+    if(reduce) return statics();
+    if(parts.length!==COUNT){ parts=Array.from({length:COUNT},()=>({x:0,y:0,a:0})); }
+    parts.forEach(seed);
+    ctx.clearRect(0,0,cv.width,cv.height);
+    raf=requestAnimationFrame(frame);
+  }
+  function stop(){ if(raf) cancelAnimationFrame(raf); raf=null; if(ctx) ctx.clearRect(0,0,cv.width,cv.height); }
+
+  return { mount, refresh:()=>{ key=''; schedule(); },
+    toggle(){ live_=!live_; if(live_){ key=''; load(); } else stop(); return live_; } };
+})();
+
+if(HAS_MAP){
+const windCtrl = L.control({position:'bottomright'});
+windCtrl.onAdd = ()=>{
+  const wrap = L.DomUtil.create('div');
+  const btn = L.DomUtil.create('button','wind-toggle on', wrap);
+  btn.textContent='Wind field';
+  const key = L.DomUtil.create('div','wind-key', wrap);
+  key.innerHTML='<span>8</span><i></i><span>35 kn</span>';
+  L.DomEvent.disableClickPropagation(wrap);
+  btn.onclick = ()=>{ const on=WindField.toggle(); btn.classList.toggle('on',on); key.style.display=on?'':'none'; };
+  return wrap;
+};
+windCtrl.addTo(map);
+WindField.mount();
+Kitemap.addLayer('windfield', ()=>WindField);
+Kitemap.on('data:refresh', ()=>WindField.refresh());
+}
+
+/* ── 10c. alerts ──────────────────────────────────────────────────────── */
+const fired = new Map();
+function askNotify(){ if('Notification' in window && Notification.permission==='default') Notification.requestPermission().catch(()=>{}); }
+function checkAlerts(){
+  const hits=[];
+  for(const [id, threshold] of alerts){
+    const spot = Kitemap.spots.find(s=>s.id===id); if(!spot) continue;
+    const sc = scoreSpot(spot, live.get(id)); if(!sc) continue;
+    if(sc.value >= threshold && Date.now() - (fired.get(id)||0) > 3*3600e3){
+      fired.set(id, Date.now()); hits.push({spot, sc});
+    }
+  }
+  if(!hits.length) return;
+  const h1 = hits[0];
+  const line = `${h1.spot.n} is at ${h1.sc.value} — ${Math.round(live.get(h1.spot.id).wind)} kn, rig the ${h1.sc.kite.size} m²`;
+  toast(hits.length>1 ? `${hits.length} spots are on` : line);
+  if('Notification' in window && Notification.permission==='granted'){
+    try{ new Notification('Kitespot Atlas', {body: hits.length>1 ? hits.map(x=>`${x.spot.n} ${x.sc.value}`).join(' · ') : line}); }catch(e){}
+  }
+}
+async function saveSessions(){ try{ await store.set('sessions', JSON.stringify(sessions.slice(-300))); }catch(e){} }
+
+/* ── 11. example plugin — proves the API is real ──────────────────────── *
+   Delete this block and the app still runs. Copy it to add your own card. */
+Kitemap.addPanel({ id:'downwinder', render({spot, wx}){
+  if(!wx || wx.wind<10) return null;
+  const drift = (wx.wind*0.28).toFixed(1);  // rough body-drag drift, km per 10 min
+  return card('Self-rescue reality check',
+    h('p',{class:'muted'}, `At ${Math.round(wx.wind)} kn from ${degToDir(wx.dir)} you drift roughly ${drift} km downwind every 10 minutes of body-dragging. `
+      + (dirScore(spot, wx.dir)<.45 ? 'Today the wind is off the working sector for this spot — check whether it is blowing offshore before you pump.' : 'Wind is in the working sector; downwind of the launch is still your only safe exit.')));
+}});
+
+window.addEventListener('error', e=>{
+  const el=document.getElementById('statusTxt');
+  if(el) { el.textContent = 'Error: '+(e.message||'script failed'); document.getElementById('status').classList.add('stale'); }
+});
+
+/* ── 11b. WebMCP — the same app, exposed to an agent ───────────────────
+   Every tool below drives the exact functions the UI buttons drive. The agent
+   does not scrape the DOM and does not get its own copy of the data: it reads
+   and writes the state the human is looking at, live, in this tab.
+   Requires a secure context — document.modelContext is undefined on http.  */
+
+const agentNotes = new Map();     // spotId -> [{note, kind, at}]
+async function saveNotes(){ try{ await store.set('agentNotes', JSON.stringify([...agentNotes])); }catch(e){} }
+async function loadNotes(){
+  try{ (JSON.parse(await store.get('agentNotes'))||[]).forEach(([k,v])=>agentNotes.set(k,v)); }catch(e){}
+}
+
+/* Agent-written notes become a real card in the detail view. */
+Kitemap.addPanel({ id:'agentnotes', render({spot}){
+  const list = agentNotes.get(spot.id);
+  if(!list?.length) return null;
+  return card('Noted by your agent',
+    ...list.map((n,i)=> h('p',{class:'muted', style:'display:flex;gap:8px;align-items:flex-start'},
+      h('span',{class:'tag', style:'flex:0 0 auto'}, n.kind),
+      h('span',{style:'flex:1'}, n.note),
+      h('button',{class:'btn', style:'flex:0 0 auto;padding:2px 7px', title:'Remove this note',
+        onclick:()=>{ list.splice(i,1); if(!list.length) agentNotes.delete(spot.id); saveNotes(); openSpot(spot,true); }},'✕'))));
+}});
+
+/* ── the provenance strip: the human sees every move the agent makes ──── */
+const agentLog = [];
+const agentEl = document.getElementById('agentLog');
+function logAgent(tool, summary){
+  agentLog.unshift({tool, summary, at:new Date()});
+  agentLog.length = Math.min(agentLog.length, 4);
+  if(!agentEl) return;
+  agentEl.classList.add('show');
+  agentEl.replaceChildren(...agentLog.map((e,i)=>
+    h('div',{class:'ev'+(i?'':' fresh')},
+      h('b',null, e.tool),
+      h('span',null, e.summary),
+      h('i',{class:'num'}, e.at.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})))));
+}
+
+/* ── shared helpers ───────────────────────────────────────────────────── */
+const byId = id => Kitemap.spots.find(s => s.id === id || norm(s.n) === norm(String(id||'')));
+const ok   = (text, structuredContent) => structuredContent === undefined
+  ? { content:[{type:'text', text}] }
+  : { content:[{type:'text', text}], structuredContent };
+const nope = text => ({ content:[{type:'text', text}], isError:true });
+
+/* Compact projection — an agent pays for every token, so send the useful ones. */
+function spotBrief(s){
+  const wx = live.get(s.id), sc = scoreSpot(s, wx);
+  return {
+    id:s.id, name:s.n, country:s.c, region:s.r, water:s.water, level:s.level,
+    windSectors:s.dirs, season:s.months,
+    live: wx ? { windKts:Math.round(wx.wind), gustKts:Math.round(wx.gust),
+                 dir:degToDir(wx.dir), tempC:Math.round(wx.temp) } : null,
+    score: sc?.value ?? null,
+    kite: sc?.kite?.size ? `${sc.kite.size}m² (${sc.kite.state})` : null,
+    verdict: !sc ? 'No data yet'
+      : wx.wind < 8 ? 'No wind — 8 kn is the floor on a twintip'
+      : verdict(sc.value, sc.kite),
+    watched: watchlist.has(s.id),
+    warnings: s.warn || [],
+  };
+}
+
+/* Keep the visible controls honest when the agent changes filters. */
+function syncControls(){
+  document.getElementById('search').value = filters.q || '';
+  document.getElementById('monthSel').value = String(filters.month || 0);
+  [...document.getElementById('waterChips').children].forEach(c =>
+    c.setAttribute('aria-pressed', String(norm(c.textContent) === norm(filters.water||'§'))));
+}
+function repaint(){ renderBoard(); paintMarkers(); renderTray(); }
+
+/* Hour-by-hour rideability, same weighting as the live score. */
+function hourScore(spot, w, g, d){
+  const k = kiteCall(w, rider.weight, rider.quiver);
+  const power = w < 8 ? 0 : Math.max(0, 100 - k.fit*150);
+  const gustS = 100 - Math.max(0, (g/Math.max(w,1)) - 1.4)*130;
+  return { value: Math.round(Math.max(0, Math.min(100,
+    power*.55 + dirScore(spot, d)*30 + Math.max(0,gustS)*.15))), kite:k };
+}
+async function forecastFor(spot){
+  const src = Kitemap.sources.find(s => s.name === 'forecast');
+  const key = 'forecast:'+spot.id, hit = srcCache.get(key);
+  if(hit && Date.now()-hit.t < 15*60e3) return hit.v;
+  const v = await src.fn(spot).catch(()=>null);
+  srcCache.set(key, {v, t:Date.now()});
+  return v;
+}
+
+/* ── registration ─────────────────────────────────────────────────────── */
+function initWebMCP(){
+  if(!window.isSecureContext || !document.modelContext){
+    const el = document.getElementById('mcpBadge');
+    if(el) el.textContent = window.isSecureContext ? 'no agent bridge' : 'https needed for agents';
+    return { supported:false, tools:[] };
+  }
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  const tools = [];
+
+  const tool = def => {
+   try{
+    const reg = document.modelContext.registerTool({
+      name: def.name,
+      description: def.description,
+      inputSchema: def.inputSchema,
+      annotations: def.annotations,
+      execute: async (input) => {
+        try { return await def.execute(input ?? {}); }
+        catch(err){ return nope(`${def.name} failed: ${err?.message || err}`); }
+      },
+    }, { signal });
+    Promise.resolve(reg).catch(e => console.warn('[atlas] tool rejected:', def.name, e?.message));
+    tools.push(def.name);
+   }catch(e){ console.warn('[atlas] tool failed to register:', def.name, e?.message); }
+  };
+
+  /* 1 — shared context. The agent inherits the human's viewport instead of
+        guessing at a region or asking them to type coordinates. */
+  tool({
+    name:'get_map_state',
+    description:"Read what the user is looking at right now: map centre, zoom, the spots inside the current viewport with their live wind and rideability score, active filters, the open spot, and the rider profile driving every kite call. Call this first whenever the user says 'here', 'this area', 'these', 'the one I'm looking at', or asks anything region-dependent without naming a place.",
+    inputSchema:{ type:'object', properties:{} },
+    annotations:{ readOnlyHint:true },
+    execute: async () => {
+      const c = HAS_MAP ? map.getCenter() : {lat:25, lng:5};
+      const b = HAS_MAP ? map.getBounds() : null;
+      const visible = Kitemap.spots.filter(s => !b || b.contains([s.lat, s.lon]));
+      const shown = visible.map(spotBrief).sort((a,x)=>(x.score??-1)-(a.score??-1)).slice(0,14);
+      const state = {
+        center:{ lat:+c.lat.toFixed(3), lon:+c.lng.toFixed(3) },
+        zoom: HAS_MAP ? +map.getZoom().toFixed(1) : null,
+        bounds: b ? { n:+b.getNorth().toFixed(2), s:+b.getSouth().toFixed(2),
+                      e:+b.getEast().toFixed(2),  w:+b.getWest().toFixed(2) } : null,
+        visibleSpots: shown,
+        totalVisible: visible.length,
+        filters:{ query:filters.q||null, water:filters.water, month:filters.month },
+        openSpot: current?.id || null,
+        compareTray: [...tray.keys()],
+        rider:{ weightKg:rider.weight, quiver:rider.quiver, level:rider.level },
+      };
+      const top = shown.slice(0,5).map(s => `${s.name} ${s.score ?? '–'}${s.live?` (${s.live.windKts}kn ${s.live.dir})`:''}`);
+      return ok(
+        `${visible.length} spot(s) in view. Best: ${top.join(', ') || 'none'}. `
+        + `Rider is ${rider.weight}kg on ${rider.quiver.join('/')}m². `
+        + (filters.water||filters.month||filters.q ? `Filters: ${JSON.stringify(state.filters)}.` : 'No filters active.'),
+        state);
+    },
+  });
+
+  /* 2 — search rewrites the live board and the markers, not a private result set. */
+  tool({
+    name:'search_spots',
+    description:"Search the spot catalogue and filter the live map to the matches — the user watches the board and markers update. Free text understands spot names, countries, regions and riding style ('flat water', 'beginner lagoon', 'waves'). Results come back ranked by current rideability for this rider.",
+    inputSchema:{
+      type:'object',
+      properties:{
+        query:{ type:'string', description:'Spot name, country, region, or riding style.' },
+        water:{ type:'string', enum:['flat','lagoon','chop','wave'], description:'Water state filter.' },
+        month:{ type:'number', minimum:1, maximum:12, description:'Keep only spots whose season covers this month (1–12).' },
+        minScore:{ type:'number', description:'Only return spots at or above this live rideability score (0–100).' },
+        limit:{ type:'number', description:'Max results, default 8.' },
+      },
+    },
+    execute: async ({ query, water, month, minScore, limit=8 }) => {
+      if(query !== undefined) setQuery(query);
+      if(water !== undefined)  filters.water = water || null;
+      if(month !== undefined)  filters.month = month || null;
+      syncControls(); repaint();
+      let list = ranked();
+      if(minScore != null) list = list.filter(r => (r.sc?.value ?? -1) >= minScore);
+      const out = list.slice(0, limit).map(r => spotBrief(r.s));
+      logAgent('search_spots', `filtered the map to ${list.length} spot(s)`);
+      if(!out.length) return ok('Nothing matched. Try dropping the water filter, widening the month, or lowering minScore.', { spots:[] });
+      return ok(
+        `${list.length} match(es), best first: ${out.map(s => `${s.name} (${s.country}) ${s.score ?? '–'}`).join('; ')}.`,
+        { matches:list.length, spots:out });
+    },
+  });
+
+  /* 3 — camera control. The human sees the flight; no screenshot round-trip. */
+  tool({
+    name:'focus_spot',
+    description:'Fly the map to a spot and open its detail view with forecast, water temperature and local intel. Use whenever the user wants to look at one spot.',
+    inputSchema:{
+      type:'object',
+      properties:{ spotId:{ type:'string', description:'Spot id or exact name from a previous tool result.' } },
+      required:['spotId'],
+    },
+    execute: async ({ spotId }) => {
+      const s = byId(spotId);
+      if(!s) return nope(`No spot matches "${spotId}". Run search_spots first.`);
+      await openSpot(s);
+      logAgent('focus_spot', `flew to ${s.n}`);
+      return ok(`Now showing ${s.n}, ${s.r} · ${s.c}.`, spotBrief(s));
+    },
+  });
+
+  /* 4 — conditions, already scored against this rider's weight and quiver. */
+  tool({
+    name:'get_conditions',
+    description:"Live wind, gusts, direction and temperature for one spot, plus the rideability score, the kite size this rider should rig, and any standing hazards. Scores are personal — they already account for the rider's weight and quiver.",
+    inputSchema:{
+      type:'object',
+      properties:{ spotId:{ type:'string' } },
+      required:['spotId'],
+    },
+    annotations:{ readOnlyHint:true },
+    execute: async ({ spotId }) => {
+      const s = byId(spotId);
+      if(!s) return nope(`No spot matches "${spotId}".`);
+      const wx = live.get(s.id);
+      if(!wx) return ok(`No live reading for ${s.n} yet — the buoy sweep runs every 10 minutes.`, spotBrief(s));
+      const sc = scoreSpot(s, wx);
+      return ok(
+        `${s.n}: ${Math.round(wx.wind)} kn gusting ${Math.round(wx.gust)} from ${degToDir(wx.dir)}, ${Math.round(wx.temp)}°C. `
+        + `Score ${sc.value}/100 — ${verdict(sc.value, sc.kite)}${sc.kite.size?`, rig the ${sc.kite.size}m²`:''}.`
+        + (s.warn?.length ? ` Standing hazards: ${s.warn.join('; ')}.` : ''),
+        spotBrief(s));
+    },
+  });
+
+  /* 5 — the question a wind table can't answer: when do I actually go? */
+  tool({
+    name:'find_window',
+    description:"Find the best rideable windows in the next 7 days for a spot, or across every spot currently on screen. Returns contiguous blocks of hours where wind strength, direction and gustiness all work for this rider, with the kite size for each block. Use for 'when should I go', 'is it worth driving out', 'any wind this weekend'.",
+    inputSchema:{
+      type:'object',
+      properties:{
+        spotId:{ type:'string', description:'One spot. Omit to scan every spot in the current viewport.' },
+        minScore:{ type:'number', description:'Quality bar for an hour to count, 0–100. Default 55.' },
+        minHours:{ type:'number', description:'Shortest window worth reporting. Default 2.' },
+      },
+    },
+    annotations:{ readOnlyHint:true },
+    execute: async ({ spotId, minScore=55, minHours=2 }) => {
+      let targets;
+      if(spotId){
+        const s = byId(spotId);
+        if(!s) return nope(`No spot matches "${spotId}".`);
+        targets = [s];
+      } else {
+        const b = HAS_MAP ? map.getBounds() : null;
+        targets = Kitemap.spots.filter(s => !b || b.contains([s.lat, s.lon])).slice(0, 6);
+        if(!targets.length) return ok('No spots in the current viewport. Zoom out or name a spot.', { windows:[] });
+      }
+
+      const windows = [];
+      for(const s of targets){
+        const F = await forecastFor(s);
+        if(!F?.hourly) continue;
+        const H = F.hourly, now = Date.now();
+        let run = null;
+        for(let i=0; i<H.time.length; i++){
+          const t = new Date(H.time[i]).getTime();
+          if(t < now) continue;
+          const hs = hourScore(s, H.wind_speed_10m[i], H.wind_gusts_10m[i], H.wind_direction_10m[i]);
+          if(hs.value >= minScore){
+            run ||= { spotId:s.id, spot:s.n, country:s.c, from:H.time[i], hours:0, peak:0, kites:new Set(), winds:[] };
+            run.hours++; run.to = H.time[i];
+            run.peak = Math.max(run.peak, hs.value);
+            run.winds.push(Math.round(H.wind_speed_10m[i]));
+            if(hs.kite.size) run.kites.add(hs.kite.size);
+            run.dir = degToDir(H.wind_direction_10m[i]);
+          } else if(run){
+            if(run.hours >= minHours) windows.push(run);
+            run = null;
+          }
+        }
+        if(run && run.hours >= minHours) windows.push(run);
+      }
+
+      if(!windows.length)
+        return ok(`Nothing above ${minScore}/100 for ${minHours}+ hours in the next 7 days${spotId?'':' at any spot in view'}. Lower minScore to see marginal sessions.`, { windows:[] });
+
+      const fmt = t => new Date(t).toLocaleString([], {weekday:'short', hour:'2-digit', minute:'2-digit'});
+      const best = windows.sort((a,b) => b.peak - a.peak || b.hours - a.hours).slice(0,5).map(w => ({
+        spotId:w.spotId, spot:w.spot, country:w.country,
+        from:fmt(w.from), to:fmt(w.to), hours:w.hours, peakScore:w.peak,
+        windKts:`${Math.min(...w.winds)}–${Math.max(...w.winds)}`, dir:w.dir,
+        kites:[...w.kites].sort((a,b)=>a-b),
+      }));
+      logAgent('find_window', `found ${windows.length} window(s) over ${targets.length} spot(s)`);
+      return ok(
+        best.map(w => `${w.spot}: ${w.from} → ${w.to} (${w.hours}h, ${w.windKts} kn ${w.dir}, peak ${w.peakScore}${w.kites.length?`, ${w.kites.join('/')}m²`:''})`).join(' · '),
+        { windows:best });
+    },
+  });
+
+  /* 6 — the compare tray is shared furniture; the agent fills it, the human keeps it. */
+  tool({
+    name:'compare_spots',
+    description:'Put two or more spots side by side in the compare tray at the bottom of the map, and return the same comparison as data. The tray stays on screen for the user after the agent moves on.',
+    inputSchema:{
+      type:'object',
+      properties:{ spotIds:{ type:'array', items:{type:'string'}, description:'Two to five spot ids.' } },
+      required:['spotIds'],
+    },
+    execute: async ({ spotIds }) => {
+      const found = spotIds.map(byId).filter(Boolean);
+      if(found.length < 2) return nope('Need at least two known spots to compare.');
+      tray.clear(); found.forEach(s => tray.set(s.id, true));
+      renderTray();
+      const rows = found.map(spotBrief);
+      logAgent('compare_spots', `staged ${found.length} spots in the compare tray`);
+      return ok(
+        rows.map(r => `${r.name}: score ${r.score ?? '–'}, ${r.live?`${r.live.windKts}kn ${r.live.dir}`:'no reading'}, ${r.water}, ${r.level}`).join(' | '),
+        { spots:rows });
+    },
+  });
+
+  /* 7 — one write that re-scores the entire map. */
+  tool({
+    name:'set_rider',
+    description:"Update the rider profile — body weight and the kite sizes they own. Every score, kite call and forecast window on the map is recalculated against it, so set this as soon as the user mentions their weight or quiver. Changing it visibly re-ranks the board.",
+    inputSchema:{
+      type:'object',
+      properties:{
+        weightKg:{ type:'number', minimum:30, maximum:140 },
+        quiver:{ type:'array', items:{type:'number'}, description:'Kite sizes in m², e.g. [7, 9, 12].' },
+        level:{ type:'string', enum:['beginner','intermediate','advanced'] },
+      },
+    },
+    execute: async ({ weightKg, quiver, level }) => {
+      if(weightKg) rider.weight = weightKg;
+      if(quiver?.length) rider.quiver = quiver.slice().sort((a,b)=>a-b);
+      if(level) rider.level = level;
+      wEl.value = rider.weight; qEl.value = rider.quiver.join(', ');
+      await saveRider(); emit('rider:change', rider);
+      repaint(); if(current) openSpot(current, true);
+      const top = ranked().slice(0,3).map(r => `${r.s.n} ${r.sc?.value ?? '–'}`);
+      logAgent('set_rider', `${rider.weight}kg on ${rider.quiver.join('/')}m² — board re-ranked`);
+      return ok(
+        `Rider set to ${rider.weight}kg, quiver ${rider.quiver.join('/')}m². Board re-ranked — now: ${top.join(', ')}.`,
+        { rider:{...rider}, topSpots:top });
+    },
+  });
+
+  /* 8 — watchlist + alert threshold, the thing that keeps working after the chat ends. */
+  tool({
+    name:'watch_spot',
+    description:'Star a spot and set the score at which the Atlas should alert the user. The watch survives the conversation — the page keeps checking every 10 minutes and fires a browser notification when the spot comes on.',
+    inputSchema:{
+      type:'object',
+      properties:{
+        spotId:{ type:'string' },
+        alertAt:{ type:'number', description:'Score 0–100 that triggers the alert. Default 70.' },
+        remove:{ type:'boolean', description:'Set true to unwatch instead.' },
+      },
+      required:['spotId'],
+    },
+    execute: async ({ spotId, alertAt=70, remove }) => {
+      const s = byId(spotId);
+      if(!s) return nope(`No spot matches "${spotId}".`);
+      if(remove){ watchlist.delete(s.id); alerts.delete(s.id); }
+      else { watchlist.add(s.id); alerts.set(s.id, alertAt); askNotify(); }
+      await saveWatch(); repaint();
+      logAgent('watch_spot', remove ? `unwatched ${s.n}` : `watching ${s.n} above ${alertAt}`);
+      return ok(remove
+        ? `${s.n} removed from the watchlist.`
+        : `Watching ${s.n}. The Atlas will alert when it scores ${alertAt} or better. ${watchlist.size} spot(s) watched.`,
+        { watchlist:[...watchlist] });
+    },
+  });
+
+  /* 9 — co-creation with teeth: a logged session changes how the app sizes kites. */
+  tool({
+    name:'log_session',
+    description:"Log a session the user just rode. Each entry retrains the app's kite-sizing constant toward how this rider actually rides, so future kite calls across every spot get more accurate. Use when the user describes a session in passing — 'I was on the 9 in about 22 knots and felt overpowered'.",
+    inputSchema:{
+      type:'object',
+      properties:{
+        spotId:{ type:'string' },
+        windKts:{ type:'number' },
+        kiteSize:{ type:'number', description:'Kite ridden, in m².' },
+        power:{ type:'string', enum:['under','good','over'], description:'How it felt.' },
+        rating:{ type:'number', minimum:1, maximum:5 },
+        note:{ type:'string' },
+        date:{ type:'string', format:'date' },
+      },
+      required:['spotId','windKts','kiteSize','power'],
+    },
+    execute: async ({ spotId, windKts, kiteSize, power, rating, note, date }) => {
+      const s = byId(spotId);
+      if(!s) return nope(`No spot matches "${spotId}".`);
+      const before = kFactor();
+      sessions.push({ id:'s'+Date.now(), spot:s.id, date:date || new Date().toISOString().slice(0,10),
+        wind:windKts, kite:kiteSize, power, rating, note, weight:rider.weight });
+      await saveSessions();
+      repaint(); if(current) openSpot(current, true);
+      const after = kFactor();
+      logAgent('log_session', `${s.n}, ${kiteSize}m² in ${windKts}kn`);
+      return ok(
+        `Logged ${kiteSize}m² at ${windKts} kn at ${s.n} (${power}). `
+        + `Sizing constant moved ${before.toFixed(0)} → ${after.toFixed(0)}; kite calls across all ${Kitemap.spots.length} spots updated. `
+        + `${sessions.length} session(s) on record.`,
+        { sessions:sessions.length, kFactor:+after.toFixed(1) });
+    },
+  });
+
+  /* 10 — the agent writes into the page, and the human can delete it. */
+  tool({
+    name:'annotate_spot',
+    description:"Attach a note to a spot's detail view — local knowledge, a hazard the user should remember, launch or logistics advice, or why this spot suits their trip. Notes are labelled as agent-written, persist across reloads, and the user can delete any of them.",
+    inputSchema:{
+      type:'object',
+      properties:{
+        spotId:{ type:'string' },
+        note:{ type:'string', description:'One or two sentences.' },
+        kind:{ type:'string', enum:['tip','hazard','logistics','plan'], description:'Default tip.' },
+      },
+      required:['spotId','note'],
+    },
+    execute: async ({ spotId, note, kind='tip' }) => {
+      const s = byId(spotId);
+      if(!s) return nope(`No spot matches "${spotId}".`);
+      const list = agentNotes.get(s.id) || [];
+      list.push({ note, kind, at:Date.now() });
+      agentNotes.set(s.id, list);
+      await saveNotes();
+      if(current?.id === s.id) openSpot(s, true);
+      logAgent('annotate_spot', `${kind} note on ${s.n}`);
+      return ok(`Note added to ${s.n}. It shows in the spot's detail view and the user can remove it.`,
+        { spotId:s.id, notes:list.length });
+    },
+  });
+
+  const badge = document.getElementById('mcpBadge');
+  if(badge) badge.textContent = `${tools.length} agent tools live`;
+  return { supported:true, tools, dispose:()=>controller.abort() };
+}
+
+/* ── 10d. loud failure ────────────────────────────────────────────────
+   If the weather API cannot be reached, say so on screen with the actual
+   reason and a retry button. Silent dashes are how this stayed a mystery. */
+function showWxError(err){
+  const host = document.getElementById('wxErr');
+  if(!host) return;
+  if(!err){ host.classList.remove('show'); host.replaceChildren(); return; }
+  const net = /Failed to fetch|NetworkError|Load failed|blocked/i.test(err.message || '');
+  const limited = /429/.test(err.message || '');
+  host.classList.add('show');
+  host.replaceChildren(
+    h('b', null, 'No live wind'),
+    h('span', null, err.message || 'request failed'),
+    h('span', {class:'hint'}, limited
+      ? 'Over the Open-Meteo free quota (10k/day, 5k/hour, counted per location). It clears on its own — the Atlas backs off for 10 minutes, then retries.'
+      : net
+      ? 'The request never left the browser — an extension, shield, or in-app browser is blocking api.open-meteo.com.'
+      : 'The API answered with an error. The reason above is what it said.'),
+    h('button', {class:'btn', onclick:()=>{ showWxError(null); refreshAll(); }}, 'Retry now'));
+}
+
+/* ── 11c. self-test — run atlasDebug() in the console if wind is missing ── */
+window.atlasDebug = async function(){
+  const out = { secureContext:window.isSecureContext, origin:location.origin,
+                webmcp: !!document.modelContext, spots:Kitemap.spots.length,
+                withLiveWind:[...live.values()].filter(v=>v.wind!=null).length,
+                lastError:lastWxError?.message || null };
+  const probe = `${OM}?latitude=36.014&longitude=-5.604&current=wind_speed_10m&wind_speed_unit=kn`;
+  try{
+    const r = await fetch(probe);
+    out.probeStatus = r.status;
+    out.probeBody = r.ok ? (await r.json()).current : (await r.text()).slice(0,200);
+  }catch(e){ out.probeStatus = 'threw'; out.probeBody = e.message; }
+  console.table(out); return out;
+};
+
+/* ── 12. boot ─────────────────────────────────────────────────────────── */
+(async function boot(){
+  if(!HAS_MAP) setStatus('map library blocked — list still works', true);
+  await loadRider();
+  try{ const w=JSON.parse(await store.get('watchlist'));
+       const list = Array.isArray(w) ? w : w.list;            // migrate old format
+       list.forEach(id=>watchlist.add(id));
+       (w.alerts||[]).forEach(([id,t])=>alerts.set(id,t));
+       watchlist.forEach(id=>{ if(!alerts.has(id)) alerts.set(id,70); });
+  }catch(e){}
+  try{ JSON.parse(await store.get('sessions')).forEach(s=>sessions.push(s)); }catch(e){}
+  await loadNotes();
+  await loadLive();                 // show the last readings instantly, spend nothing
+  paintMarkers(); renderBoard();
+  await refreshAll();
+  // The agent bridge is an enhancement. It registers after the app is already
+  // working, and a failure here must never take the weather data with it.
+  try{
+    const mcp = initWebMCP();
+    if(mcp.supported) console.info('WebMCP ready:', mcp.tools.join(', '));
+  }catch(e){
+    console.warn('[atlas] WebMCP init failed, app continues', e);
+    const b = document.getElementById('mcpBadge');
+    if(b) b.textContent = 'agent bridge unavailable';
+  }
+  const m = location.hash.match(/spot=([\w-]+)/);
+  if(m){ const s=Kitemap.spots.find(x=>x.id===m[1]); if(s) openSpot(s); }
+  // Top up when the user stops panning — only the new viewport gets fetched.
+  if(HAS_MAP){
+    let panT;
+    map.on('moveend', ()=>{ clearTimeout(panT); panT = setTimeout(()=>refreshAll(), 900); });
+  }
+  // Idle poll, paused while the tab is hidden.
+  setInterval(()=>{ if(!document.hidden) refreshAll(); }, 15*60*1000);
+})();
+</script>
+</body>
+</html>
