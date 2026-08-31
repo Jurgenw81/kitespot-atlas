@@ -2,7 +2,7 @@
 
 A live world map of 211 kitesurfing spots that an AI agent can operate alongside you.
 
-**Live:** https://YOURNAME.github.io/kitespot-atlas/
+**Live:** https://jurgenw81.github.io/kitespot-atlas
 **Demo:** https://youtu.be/YOURVIDEO
 
 Every spot is scored in real time against *your* body weight and *your* kite
